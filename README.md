@@ -235,10 +235,8 @@ Data Space Ecosystem, and HydroATLAS. See [`ATTRIBUTION.md`](ATTRIBUTION.md).
 }
 
 @misc{islam2026aquanordsedata,
-  author       = {Islam, Md Moinul and Demil, Getnet and
-                  Oussalah, Mourad},
-  title        = {{AquaNord-SE}: A Large-Scale Longitudinal Multimodal
-                  Benchmark for {Swedish} Inland Water Quality [Dataset] (Version 1)},
+  author       = {Islam, Md Moinul and Demil, Getnet and Oussalah, Mourad},
+  title        = {{AquaNord-SE}: A Large-Scale Longitudinal Multimodal Benchmark for {Swedish} Inland Water Quality [Dataset] (Version 1)},
   year         = {2026},
   doi          = {10.23729/fd-b932bcb9-1705-379e-9f47-0c0af9cbaba9}
 }
