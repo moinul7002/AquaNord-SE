@@ -218,7 +218,7 @@ Data Space Ecosystem, and HydroATLAS. See [`ATTRIBUTION.md`](ATTRIBUTION.md).
 ### BibTeX
 
 ```bibtex
-@inproceedings{islam2026aquadnord,
+@inproceedings{islam2026aquadnordse,
   author = {Islam, Md Moinul and Demil, Getnet and Oussalah, Mourad},
   title = {AquaNord-SE: A Large-Scale Longitudinal Multimodal Benchmark for Swedish Inland Water Quality},
   year = {2026},
