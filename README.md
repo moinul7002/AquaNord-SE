@@ -1,6 +1,6 @@
 # AquaNord-SE
 
-AquaNord-SE is a large-scale, analysis-ready benchmark dataset covering **883,325 station–date instances** from **18,743 monitoring stations** across Sweden over 26 years. It co-registers quality-approved in-situ water quality chemistry with five satellite sensors, ERA5-Land and MESAN reanalysis, and 72 HydroATLAS catchment attributes, and ships a gridded Water Quality Index (WQI) NetCDF at 5 km resolution.
+AquaNord-SE is a large-scale, analysis-ready benchmark dataset covering **883,325 station-date instances** from **18,743 monitoring stations** across Sweden over 26 years. It co-registers quality-approved in-situ water quality chemistry with five satellite sensors, ERA5-Land and MESAN reanalysis, and 72 HydroATLAS catchment attributes, and ships a gridded Water Quality Index (WQI) NetCDF at 5 km resolution.
 
 Associated paper: *AquaNord-SE: A Large-Scale Longitudinal Multimodal Benchmark for Swedish Inland Water Quality*, CIKM '26. See [Citation](#citation).
 
@@ -200,11 +200,10 @@ All outputs are written to `data/outputs/figures/`, `data/outputs/tables/`, and 
 
 If you use AquaNord-SE, please cite **both the paper and the dataset**.
 
-> Md Moinul Islam, Getnet Demil, and Mourad Oussalah (2026).
-> AquaNord-SE: A Large-Scale Longitudinal Multimodal Benchmark for Swedish
-> Inland Water Quality. In *Proceedings of the 35th ACM International
-> Conference on Information and Knowledge Management (CIKM '26)*, November
-> 07–11, 2026, Rome, Italy. ACM, New York, NY, USA.
+> Md Moinul Islam, Getnet Demil, and Mourad Oussalah. 2026.
+> AquaNord-SE: A Large-Scale Longitudinal Multimodal Benchmark for Swedish Inland Water Quality.
+> In Proceedings of the 35th ACM International Conference on Information and Knowledge Management (CIKM '26).
+> Association for Computing Machinery, New York, NY, USA, 1743–1754.
 > https://doi.org/10.1145/3799682.3840989
 
 > Md Moinul Islam, Getnet Demil, and Mourad Oussalah (2026).
@@ -219,18 +218,20 @@ Data Space Ecosystem, and HydroATLAS. See [`ATTRIBUTION.md`](ATTRIBUTION.md).
 ### BibTeX
 
 ```bibtex
-@inproceedings{islam2026aquanordse,
-  author    = {Islam, Md Moinul and Demil, Getnet and
-               Oussalah, Mourad},
-  title     = {{AquaNord-SE}: A Large-Scale Longitudinal Multimodal
-               Benchmark for {Swedish} Inland Water Quality},
-  booktitle = {Proceedings of the 35th ACM International Conference on
-               Information and Knowledge Management (CIKM '26)},
-  year      = {2026},
-  location  = {Rome, Italy},
+@inproceedings{islam2026aquadnord,
+  author = {Islam, Md Moinul and Demil, Getnet and Oussalah, Mourad},
+  title = {AquaNord-SE: A Large-Scale Longitudinal Multimodal Benchmark for Swedish Inland Water Quality},
+  year = {2026},
+  isbn = {9798400725395},
   publisher = {Association for Computing Machinery},
-  address   = {New York, NY, USA},
-  doi       = {10.1145/3799682.3840989}
+  address = {New York, NY, USA},
+  url = {https://doi.org/10.1145/3799682.3840989},
+  doi = {10.1145/3799682.3840989},
+  booktitle = {Proceedings of the 35th ACM International Conference on Information and Knowledge Management},
+  pages = {1743–1754},
+  numpages = {12},
+  location = {Rome, Italy},
+  series = {CIKM '26}
 }
 
 @misc{islam2026aquanordsedata,
