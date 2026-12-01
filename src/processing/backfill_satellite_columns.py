@@ -110,14 +110,26 @@ def main():
         description="Backfill owt_class_v1_provisional, rw_blue_negative_flag, ac_method "
                     "onto existing satellite Parquet files.",
     )
-    p.add_argument("--sat-dir", default=str(SAT_DIR),
-                   help="Directory containing sweden_*_stations_*.parquet files")
+    p.add_argument("--sat-dir", default=None,
+                   help="Directory containing satellite Parquet files (overrides --country)")
+    p.add_argument("--country", default="SE",
+                   help="Country code; resolves to data/raw/satellite/{COUNTRY}/ (default: SE)")
     p.add_argument("--dry-run", action="store_true",
                    help="Report what would change without writing anything")
     args = p.parse_args()
 
-    sat_dir = Path(args.sat_dir)
-    files = sorted(sat_dir.glob("sweden_*_stations_*.parquet"))
+    if args.sat_dir:
+        sat_dir = Path(args.sat_dir)
+    else:
+        sat_dir = Path(f"data/raw/satellite/{args.country}")
+
+    # Stats mode:    {sat_dir}/{sensor}/stats/*_stats.parquet
+    # Stations mode: {sat_dir}/{sensor}/stations/*_stations.parquet
+    stats_files    = sorted(sat_dir.glob("*/stats/*_stats.parquet"))
+    stations_files = sorted(sat_dir.glob("*/stations/*_stations.parquet"))
+    files = list(stats_files) + list(stations_files)
+    if not files:
+        files = sorted(sat_dir.glob("**/*.parquet"))
 
     if not files:
         logger.warning(f"No station Parquet files found in {sat_dir}")

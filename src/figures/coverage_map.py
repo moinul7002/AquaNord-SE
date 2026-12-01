@@ -10,7 +10,7 @@ provide geographic context.
 Output: data/outputs/figures/fig1_coverage_map.png  (300 dpi)
 
 Usage:
-    python -m src.evaluation.coverage_map
+    python -m src.figures.coverage_map
 """
 
 import logging

@@ -41,10 +41,10 @@ Outputs:
   data/outputs/multimodal_sensor_coverage.csv        — RMSE vs sensor availability
 
 Usage:
-    python -m src.evaluation.multimodal_baselines
-    python -m src.evaluation.multimodal_baselines --models lstm presto crossmodal mosaiks
-    python -m src.evaluation.multimodal_baselines --window 90   # 90-day ERA5 lookback
-    python -m src.evaluation.multimodal_baselines --models lstm --window 30
+    python -m src.models.multimodal_baselines
+    python -m src.models.multimodal_baselines --models lstm presto crossmodal mosaiks
+    python -m src.models.multimodal_baselines --window 90   # 90-day ERA5 lookback
+    python -m src.models.multimodal_baselines --models lstm --window 30
 """
 
 import argparse
@@ -69,9 +69,27 @@ logger = logging.getLogger(__name__)
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 
-MULTIMODAL_DIR = Path("data/processed/nordic_multimodal_dataset")
-ERA5_RAW_DIR   = Path("data/raw/era5")
+MULTIMODAL_DIR = Path("data/processed/nordic_multimodal_dataset/SE")
+ERA5_RAW_DIR   = Path("data/processed/era5/SE")
 ATLAS_PATH     = Path("data/raw/hydroatlas/hydroatlas_station_covariates_SE.parquet")
+
+# ── country selection ─────────────────────────────────────────────────────────
+# The multimodal dataset moved to a per-country subdirectory when FI was added
+# (nordic_multimodal_dataset/SE/...). These constants pointed at the old root,
+# which no longer exists, so every load silently missed. _set_country() rebinds
+# them so the existing references keep working for either country.
+
+COUNTRY = "SE"
+
+
+def _set_country(country: str) -> None:
+    global COUNTRY, MULTIMODAL_DIR, ERA5_RAW_DIR, ATLAS_PATH
+    COUNTRY = country.upper()
+    MULTIMODAL_DIR = Path(f"data/processed/nordic_multimodal_dataset/{COUNTRY}")
+    ERA5_RAW_DIR = Path(f"data/processed/era5/{COUNTRY}")
+    ATLAS_PATH = Path(
+        f"data/raw/hydroatlas/hydroatlas_station_covariates_{COUNTRY}.parquet")
+
 OUT_DIR        = Path("data/outputs")
 
 TARGETS = ["chla_ug_l", "tp_ug_l", "secchi_m"]
@@ -209,36 +227,23 @@ def _load_patches() -> np.ndarray:
 
 
 def _load_era5_station_ts() -> dict:
+    """{station_id: DataFrame(index=date, cols=ERA5_SEQ_COLS)}.
+
+    Reads the grid-cell-keyed ERA5 written by `era5_station_remap`. The raw
+    station-keyed extraction covered only one representative station per ERA5
+    grid cell (~1/3 of the WQ stations) and cross-joined two distant cells for
+    station ids shared by SMHI HydroObs and SLU MVM; both are fixed there.
+    Stations in one cell share a frame object, so this stays cheap.
     """
-    Load all yearly ERA5 parquets and return a per-station dict of sorted daily DataFrames.
-    Only loads stations present in at least one ERA5 file.
-    Returns: {station_id_str: DataFrame(index=date, columns=ERA5_SEQ_COLS)}
-    """
-    files = sorted(ERA5_RAW_DIR.glob("era5_sweden_*.parquet"))
-    if not files:
-        logger.warning("No ERA5 parquet files found in data/raw/era5/ — LSTM/Presto disabled")
+    from src.processing.era5_station_remap import era5_station_series
+
+    out = era5_station_series("SE", ERA5_SEQ_COLS)
+    if not out:
+        logger.warning("No cell-keyed ERA5 found — run src.processing.era5_station_remap")
         return {}
-
-    logger.info(f"Loading {len(files)} ERA5 yearly parquets...")
-    frames = []
-    for f in files:
-        df = pd.read_parquet(f, columns=["station_id", "date"] + ERA5_SEQ_COLS)
-        df["station_id"] = df["station_id"].astype(str)
-        df["date"] = pd.to_datetime(df["date"])
-        frames.append(df)
-
-    era5 = pd.concat(frames, ignore_index=True)
-    era5 = era5.sort_values(["station_id", "date"])
-
-    station_ts = {}
-    for sid, grp in era5.groupby("station_id", sort=False):
-        ts = grp.set_index("date")[ERA5_SEQ_COLS].astype("float32")
-        # Fill internal gaps with forward-fill (max 7 days); leave leading NaN as 0
-        ts = ts.ffill(limit=7).fillna(0.0)
-        station_ts[str(sid)] = ts
-
-    logger.info(f"  ERA5 station time-series loaded: {len(station_ts):,} stations")
-    return station_ts
+    out = {sid: ts.ffill(limit=7).fillna(0.0) for sid, ts in out.items()}
+    logger.info("ERA5 station time-series loaded: %d stations", len(out))
+    return out
 
 
 def _build_era5_sequences(
@@ -1328,7 +1333,7 @@ def run(requested_models: list = None, window: int = 30,
     # Try to join n_sat_obs_* columns from feature table for sensor coverage
     _sat_cols = [f"n_sat_obs_{s}" for s in
                  ["modis", "landsat", "sentinel1", "sentinel2", "sentinel3"]]
-    _ft_sample = Path("data/interim/SE/feature_table_SE_2020.parquet")
+    _ft_sample = Path("data/interim/SE/feature_table/feature_table_SE_2020.parquet")
     if _ft_sample.exists():
         try:
             _ft_cols = pd.read_parquet(_ft_sample, columns=["station_id", "date"]
@@ -2008,6 +2013,9 @@ def main():
     parser = argparse.ArgumentParser(
         description="Multimodal baselines for NordWQ-26 (CIKM 2026)")
     parser.add_argument(
+        "--country", default="SE", choices=["SE", "FI"],
+        help="Which country's multimodal dataset to evaluate.")
+    parser.add_argument(
         "--models", nargs="+",
         default=["mosaiks", "lstm", "lstm_temporal",
                  "crossmodal", "presto", "trimodal"],
@@ -2024,6 +2032,8 @@ def main():
         "--force-cache", action="store_true",
         help="Rebuild ERA5 sequence caches even if they exist")
     args = parser.parse_args()
+    _set_country(args.country)
+    logger.info(f"Country: {COUNTRY}  ({MULTIMODAL_DIR})")
     run(args.models, args.window, args.n_months, args.force_cache)
 
 

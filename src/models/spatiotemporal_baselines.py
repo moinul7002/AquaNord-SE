@@ -54,10 +54,10 @@ Outputs:
   data/outputs/spatiotemporal_baseline_results.tex
 
 Usage:
-    python -m src.evaluation.spatiotemporal_baselines
-    python -m src.evaluation.spatiotemporal_baselines --models convlstm cnn_transformer
-    python -m src.evaluation.spatiotemporal_baselines --window 30 --k_neighbors 8
-    python -m src.evaluation.spatiotemporal_baselines --window 90
+    python -m src.models.spatiotemporal_baselines
+    python -m src.models.spatiotemporal_baselines --models convlstm cnn_transformer
+    python -m src.models.spatiotemporal_baselines --window 30 --k_neighbors 8
+    python -m src.models.spatiotemporal_baselines --window 90
 """
 
 import argparse
@@ -84,10 +84,29 @@ logger = logging.getLogger(__name__)
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 
-MULTIMODAL_DIR = Path("data/processed/nordic_multimodal_dataset")
-ERA5_RAW_DIR   = Path("data/raw/era5")
+MULTIMODAL_DIR = Path("data/processed/nordic_multimodal_dataset/SE")
+ERA5_RAW_DIR   = Path("data/processed/era5/SE")
 ATLAS_PATH     = Path("data/raw/hydroatlas/hydroatlas_station_covariates_SE.parquet")
 FEATURE_TABLE_DIR = Path("data/interim/SE/feature_table")
+
+# ── country selection ─────────────────────────────────────────────────────────
+# The multimodal dataset moved to a per-country subdirectory when FI was added
+# (nordic_multimodal_dataset/SE/...). These constants pointed at the old root,
+# which no longer exists, so every load silently missed. _set_country() rebinds
+# them so the existing references keep working for either country.
+
+COUNTRY = "SE"
+
+
+def _set_country(country: str) -> None:
+    global COUNTRY, MULTIMODAL_DIR, ERA5_RAW_DIR, ATLAS_PATH, FEATURE_TABLE_DIR
+    COUNTRY = country.upper()
+    MULTIMODAL_DIR = Path(f"data/processed/nordic_multimodal_dataset/{COUNTRY}")
+    ERA5_RAW_DIR = Path(f"data/processed/era5/{COUNTRY}")
+    ATLAS_PATH = Path(
+        f"data/raw/hydroatlas/hydroatlas_station_covariates_{COUNTRY}.parquet")
+    FEATURE_TABLE_DIR = Path(f"data/interim/{COUNTRY}/feature_table")
+
 OUT_DIR        = Path("data/outputs")
 
 TARGETS       = ["chla_ug_l", "tp_ug_l", "secchi_m"]
@@ -163,22 +182,21 @@ def _load_patches() -> np.ndarray:
 
 
 def _load_era5_station_ts() -> dict:
-    """Return {station_id: DataFrame(index=date, cols=ERA5_SEQ_COLS)}."""
-    files = sorted(ERA5_RAW_DIR.glob("era5_sweden_*.parquet"))
-    if not files:
+    """{station_id: DataFrame(index=date, cols=ERA5_SEQ_COLS)}.
+
+    Reads the grid-cell-keyed ERA5 written by `era5_station_remap`. The raw
+    station-keyed extraction covered only one representative station per ERA5
+    grid cell (~1/3 of the WQ stations) and cross-joined two distant cells for
+    station ids shared by SMHI HydroObs and SLU MVM; both are fixed there.
+    Stations in one cell share a frame object, so this stays cheap.
+    """
+    from src.processing.era5_station_remap import era5_station_series
+
+    out = era5_station_series("SE", ERA5_SEQ_COLS)
+    if not out:
+        logger.warning("No cell-keyed ERA5 found — run src.processing.era5_station_remap")
         return {}
-    frames = []
-    for f in files:
-        df = pd.read_parquet(f, columns=["station_id", "date"] + ERA5_SEQ_COLS)
-        df["station_id"] = df["station_id"].astype(str)
-        df["date"]       = pd.to_datetime(df["date"])
-        frames.append(df)
-    era5 = pd.concat(frames, ignore_index=True).sort_values(["station_id", "date"])
-    out = {}
-    for sid, grp in era5.groupby("station_id", sort=False):
-        ts = grp.set_index("date")[ERA5_SEQ_COLS].astype("float32")
-        ts = ts.ffill(limit=7).fillna(0.0)
-        out[str(sid)] = ts
+    out = {sid: ts.ffill(limit=7).fillna(0.0) for sid, ts in out.items()}
     logger.info("ERA5 station time-series loaded: %d stations", len(out))
     return out
 
@@ -221,7 +239,13 @@ def _build_sequences(meta: pd.DataFrame, station_ts: dict,
     return seq, msk
 
 
-ERA5_H5_PATH = Path("data/processed/patches_hdf5/era5_wq.h5")
+_H5_DIR = Path("data/processed/patches_hdf5")
+# consolidate_patches.py writes one archive per country (era5_wq_se.h5); the
+# older single-country name is kept as a fallback. Getting this wrong is silent:
+# _build_patch_sequences falls back to static-patch replication, which produces
+# near-identical R2 across every patch architecture.
+ERA5_H5_PATH = next((p for p in (_H5_DIR / "era5_wq_se.h5", _H5_DIR / "era5_wq.h5")
+                     if p.exists()), _H5_DIR / "era5_wq_se.h5")
 
 
 def _build_patch_sequences(meta: pd.DataFrame, patches: np.ndarray,
@@ -1227,6 +1251,8 @@ def _compute_quantile(model_name: str, meta: pd.DataFrame,
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--country", default="SE", choices=["SE", "FI"],
+                    help="Which country's multimodal dataset to evaluate.")
     ap.add_argument("--models", nargs="+",
                     default=["convlstm", "cnn_transformer",
                              "timesformer", "stgcn", "dcrnn"],
@@ -1237,6 +1263,8 @@ def main():
     ap.add_argument("--epochs",      type=int, default=30)
     ap.add_argument("--batch",       type=int, default=128)
     args = ap.parse_args()
+    _set_country(args.country)
+    logger.info(f"Country: {COUNTRY}  ({MULTIMODAL_DIR})")
 
     device = _device()
     logger.info("Device: %s", device)

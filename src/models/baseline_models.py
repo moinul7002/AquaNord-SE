@@ -42,9 +42,9 @@ Outputs:
   data/outputs/baseline_feature_importance.parquet — top-20 features (RF/XGB/LGB)
 
 Usage:
-    python -m src.evaluation.baseline_models
-    python -m src.evaluation.baseline_models --models rf xgb lgb
-    python -m src.evaluation.baseline_models --max-rows 100000   # FT-Trans subsample
+    python -m src.models.baseline_models
+    python -m src.models.baseline_models --models rf xgb lgb
+    python -m src.models.baseline_models --max-rows 100000   # FT-Trans subsample
 """
 
 import argparse
@@ -67,12 +67,13 @@ warnings.filterwarnings("ignore", category=UserWarning)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
 
-INTERIM      = Path("data/interim/SE")
-FEATURE_DIR  = INTERIM / "feature_table"
-ATLAS_PATH   = Path("data/raw/hydroatlas/hydroatlas_station_covariates_SE.parquet")
-DERIVED_PATH = Path("data/interim/SE/derived_wq_params.parquet")
-SPLIT_PATH   = Path("data/processed/nordic_multimodal_dataset/split_index.parquet")
+# Per-country paths are built inside the loaders (_load_feature_tables,
+# _load_atlas, _get_cv_groups) so that --countries SE,FI works. The old
+# module-level SE constants were dead or, in SPLIT_PATH's case, joined on a
+# colliding key; both are gone.
 OUT_DIR      = Path("data/outputs")
+
+_DEFAULT_COUNTRIES = ["SE"]
 
 TARGETS = ["chla_ug_l", "tp_ug_l", "secchi_m"]
 
@@ -127,12 +128,26 @@ ROLLING_ORIGINS = [
 
 SENSORS = ["modis", "landsat", "sentinel1", "sentinel2", "sentinel3"]
 
+# Waterbody type encoding: lake=2, river=1, none=0
+_WATERBODY_TYPE_MAP = {"lake": 2, "river": 1, "none": 0}
+
 
 # ── Loaders ───────────────────────────────────────────────────────────────────
 
-def _load_feature_tables(start_year: int, end_year: int) -> pd.DataFrame:
-    frames = [pd.read_parquet(p) for yr in range(start_year, end_year + 1)
-              if (p := FEATURE_DIR / f"feature_table_SE_{yr}.parquet").exists()]
+def _load_feature_tables(start_year: int, end_year: int,
+                         countries=None) -> pd.DataFrame:
+    if countries is None:
+        countries = _DEFAULT_COUNTRIES
+    frames = []
+    for country in countries:
+        feat_dir = Path(f"data/interim/{country}/feature_table")
+        for yr in range(start_year, end_year + 1):
+            p = feat_dir / f"feature_table_{country}_{yr}.parquet"
+            if p.exists():
+                chunk = pd.read_parquet(p)
+                if "country" not in chunk.columns:
+                    chunk["country"] = country
+                frames.append(chunk)
     if not frames:
         logger.error("No feature tables found — run build_feature_table.py first")
         return pd.DataFrame()
@@ -143,12 +158,19 @@ def _load_feature_tables(start_year: int, end_year: int) -> pd.DataFrame:
     return df
 
 
-def _load_atlas() -> pd.DataFrame:
-    if not ATLAS_PATH.exists():
+def _load_atlas(countries=None) -> pd.DataFrame:
+    if countries is None:
+        countries = _DEFAULT_COUNTRIES
+    frames = []
+    for country in countries:
+        p = Path(f"data/raw/hydroatlas/hydroatlas_station_covariates_{country}.parquet")
+        if p.exists():
+            df = pd.read_parquet(p)
+            df["station_id"] = df["station_id"].astype(str)
+            frames.append(df)
+    if not frames:
         return pd.DataFrame()
-    df = pd.read_parquet(ATLAS_PATH)
-    df["station_id"] = df["station_id"].astype(str)
-    return df
+    return pd.concat(frames, ignore_index=True).drop_duplicates("station_id")
 
 
 def _add_trophic_class(ft: pd.DataFrame) -> pd.DataFrame:
@@ -175,21 +197,70 @@ def _sensor_count(ft: pd.DataFrame) -> pd.Series:
     return counts
 
 
-def _get_cv_groups(ft: pd.DataFrame) -> np.ndarray:
-    if SPLIT_PATH.exists():
+def _get_cv_groups(ft: pd.DataFrame, countries=None) -> np.ndarray:
+    """Spatial GroupKFold keys, joined on (country, station_id, date).
+
+    NOT on sample_id. Two different namespaces share that column name:
+    the feature tables carry SLU MVM's own sample identifier (283,715 ..
+    1,461,819, inherited from the raw chemistry), while split_index.sample_id is
+    build_multimodal_dataset's positional row index (0 .. n-1). Merging the two
+    matched 50.7% of SE rows purely by numeric coincidence — of which only 3.7%
+    received the correct fold — and collapsed the remaining 49.3% into a single
+    "unknown" group. The spatial CV was therefore not separating lakes/basins
+    across folds at all, which inflates every score.
+
+    SYKE carries no sample_id, so FI feature tables never had the column and
+    would have fallen through to the latitude fallback regardless.
+    """
+    if countries is None:
+        countries = _DEFAULT_COUNTRIES
+
+    frames = []
+    for country in countries:
+        meta = Path(f"data/processed/nordic_multimodal_dataset/{country}/metadata.parquet")
+        if not meta.exists():
+            continue
         try:
-            split = pd.read_parquet(SPLIT_PATH, columns=["sample_id", "fold_key"])
-            if "sample_id" in ft.columns:
-                merged = ft[["sample_id"]].merge(split, on="sample_id", how="left")
-                return pd.Categorical(merged["fold_key"].fillna("unknown")).codes
+            m = pd.read_parquet(meta, columns=["station_id", "date", "fold_key"])
         except Exception:
-            pass
-    atlas = _load_atlas()
-    if not atlas.empty and "latitude" in atlas.columns:
-        lat_map = atlas.set_index("station_id")["latitude"].to_dict()
-        lats = ft["station_id"].map(lat_map).fillna(60.0)
-    else:
-        lats = pd.Series(60.0, index=ft.index)
+            continue
+        m["country"]    = country
+        m["station_id"] = m["station_id"].astype(str)
+        m["date"]       = pd.to_datetime(m["date"])
+        frames.append(m)
+
+    if frames:
+        split = pd.concat(frames, ignore_index=True).drop_duplicates(
+            ["country", "station_id", "date"])
+        key = ft[["station_id", "date"]].copy()
+        key["station_id"] = key["station_id"].astype(str)
+        key["date"]       = pd.to_datetime(key["date"])
+        key["country"]    = ft["country"] if "country" in ft.columns else countries[0]
+        merged = key.merge(split, on=["country", "station_id", "date"], how="left")
+        matched = merged["fold_key"].notna().sum()
+        logger.info(f"  CV groups: {matched:,}/{len(ft):,} rows matched a spatial "
+                    f"fold key ({100 * matched / max(len(ft), 1):.1f}%)")
+        if matched:
+            return pd.Categorical(merged["fold_key"].fillna("unknown")).codes
+
+    # Fallback: no multimodal metadata available. Group by the station's own
+    # lake / basin identity from HydroATLAS rather than by latitude band.
+    logger.warning("  No multimodal metadata found — deriving CV groups from "
+                   "HydroATLAS Hylak_id (lakes) and 0.5-degree cells (rivers)")
+    atlas = _load_atlas(countries)
+    if not atlas.empty and "Hylak_id" in atlas.columns:
+        a = atlas.drop_duplicates("station_id").set_index("station_id")
+        hyl = ft["station_id"].astype(str).map(a["Hylak_id"])
+        lat = ft["station_id"].astype(str).map(a["latitude"]) if "latitude" in a.columns else None
+        lon = ft["station_id"].astype(str).map(a["longitude"]) if "longitude" in a.columns else None
+        keys = hyl.map(lambda v: f"lake_{int(v)}" if pd.notna(v) else None)
+        if lat is not None and lon is not None:
+            cell = ("cell_" + (lat.fillna(60.0) * 2).round().astype(int).astype(str)
+                    + "_" + (lon.fillna(15.0) * 2).round().astype(int).astype(str))
+            keys = keys.fillna(cell)
+        return pd.Categorical(keys.fillna("unknown")).codes
+
+    lats = pd.Series(60.0, index=ft.index)
     return lats.apply(lambda v: int(float(v))).values
 
 
@@ -448,6 +519,42 @@ def _build_ft_transformer_factory():
     return lambda max_rows=None: FTTransformer(max_rows=max_rows)
 
 
+# ── Within-mode scaling helper (Option 3) ─────────────────────────────────────
+
+def _within_mode_scale(Xtr: np.ndarray, Xva: np.ndarray,
+                        modes_tr: np.ndarray, modes_va: np.ndarray):
+    """
+    Fit a StandardScaler per satellite_mode group on the training fold,
+    transform each group separately.  Prevents variance compression of
+    lake-polygon aggregate features (mode=1) from contaminating point-sample
+    features (mode=0) and vice versa.
+
+    Falls back to a single scaler when only one mode is present in training.
+    """
+    unique_modes = np.unique(modes_tr)
+    if len(unique_modes) == 1:
+        sc = StandardScaler()
+        return sc.fit_transform(Xtr), sc.transform(Xva)
+
+    Xtr_out = np.empty_like(Xtr, dtype=np.float32)
+    Xva_out = np.empty_like(Xva, dtype=np.float32)
+    sc_global = StandardScaler().fit(Xtr)   # fallback for unseen val modes
+
+    for mv in unique_modes:
+        tr_m = modes_tr == mv
+        sc   = StandardScaler()
+        Xtr_out[tr_m] = sc.fit_transform(Xtr[tr_m])
+        va_m = modes_va == mv
+        if va_m.any():
+            Xva_out[va_m] = sc.transform(Xva[va_m])
+
+    for mv in np.unique(modes_va):
+        if mv not in unique_modes:
+            Xva_out[modes_va == mv] = sc_global.transform(Xva[modes_va == mv])
+
+    return Xtr_out, Xva_out
+
+
 # ── Cross-validated evaluation ─────────────────────────────────────────────────
 
 def _conformal_cv(model_spec, X, y, groups, n_splits,
@@ -515,9 +622,20 @@ def _conformal_cv(model_spec, X, y, groups, n_splits,
     return rows
 
 
-def _cv_predict(model_spec, X, y, groups, station_ids, n_splits, scaler=None):
-    """Run GroupKFold CV and return prediction array (log-space)."""
+# Models that failed with CUDA arch mismatch — skip for remainder of run.
+_cuda_failed_models: set = set()
+
+
+def _cv_predict(model_spec, X, y, groups, station_ids, n_splits, sat_modes=None):
+    """Run GroupKFold CV and return prediction array (log-space).
+
+    sat_modes: row-level satellite_mode array (0=point, 1=stats).  When provided
+    and multiple modes exist in a training fold, within-mode StandardScaler is
+    applied to scale-sensitive models (Option 3 treatment).
+    """
     mname, factory, needs_scale = model_spec
+    if mname in _cuda_failed_models:
+        return np.full(len(y), np.nan)
     cv = GroupKFold(n_splits=min(n_splits, len(np.unique(groups))))
     preds = np.full(len(y), np.nan)
 
@@ -530,14 +648,22 @@ def _cv_predict(model_spec, X, y, groups, station_ids, n_splits, scaler=None):
             m = factory()
             Xtr, Xva = X[tr], X[va]
             if needs_scale:
-                sc = StandardScaler()
-                Xtr = sc.fit_transform(Xtr)
-                Xva = sc.transform(Xva)
+                if sat_modes is not None and len(np.unique(sat_modes[tr])) > 1:
+                    Xtr, Xva = _within_mode_scale(Xtr, Xva, sat_modes[tr], sat_modes[va])
+                else:
+                    sc = StandardScaler()
+                    Xtr = sc.fit_transform(Xtr)
+                    Xva = sc.transform(Xva)
             try:
                 m.fit(Xtr, y[tr])
                 preds[va] = m.predict(Xva)
             except Exception as exc:
                 logger.warning(f"  {mname} fold failed: {exc}")
+                # CUDA kernel/arch mismatch is unrecoverable — mark and skip remaining folds.
+                if "CUDA" in str(exc) or "kernel image" in str(exc):
+                    _cuda_failed_models.add(mname)
+                    logger.warning(f"  {mname}: CUDA arch mismatch — disabling for this run")
+                    break
 
     return preds
 
@@ -565,6 +691,8 @@ def _rolling_origin_eval(ft, X_full, y_full, groups, station_ids,
         for mname, (factory, needs_scale) in model_specs.items():
             if mname in ("QuantileLGB_p10", "QuantileLGB_p90"):
                 continue
+            if mname in _cuda_failed_models:
+                continue
             try:
                 if mname == "StationMean":
                     m = StationMeanBaseline()
@@ -585,6 +713,8 @@ def _rolling_origin_eval(ft, X_full, y_full, groups, station_ids,
                 logger.info(f"  rolling {label} {mname}: RMSE={m_res['rmse']:.3f}")
             except Exception as exc:
                 logger.warning(f"  rolling {label} {mname}: {exc}")
+                if "CUDA" in str(exc) or "kernel image" in str(exc):
+                    _cuda_failed_models.add(mname)
     return rows
 
 
@@ -592,23 +722,29 @@ def _rolling_origin_eval(ft, X_full, y_full, groups, station_ids,
 
 def run(start_year=2000, end_year=2025,
         requested_models=None, max_rows=None,
-        requested_targets=None, force=False):
+        requested_targets=None, force=False,
+        countries=None, satellite_sensitivity=False):
     if requested_models is None:
         requested_models = ["mean", "linear", "rf", "xgb", "lgb", "mlp",
                             "fttrans", "quantile"]
+    if countries is None:
+        countries = _DEFAULT_COUNTRIES
     active_targets = requested_targets if requested_targets else TARGETS
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    logger.info(f"Loading feature tables {start_year}–{end_year}")
-    ft = _load_feature_tables(start_year, end_year)
+    logger.info(f"Loading feature tables {start_year}–{end_year}  countries={countries}")
+    ft = _load_feature_tables(start_year, end_year, countries)
     if ft.empty:
         return
 
-    atlas = _load_atlas()
+    atlas = _load_atlas(countries)
     if not atlas.empty:
         ha_cols = [c for c in HYDROATLAS_FEATURES if c in atlas.columns]
         # Only merge columns not already in ft — feature table may have joined atlas upstream
         ha_to_add = [c for c in ha_cols if c not in ft.columns]
+        # Also carry hydro_source for waterbody_type encoding
+        if "hydro_source" in atlas.columns and "hydro_source" not in ft.columns:
+            ha_to_add = ha_to_add + ["hydro_source"]
         if ha_to_add:
             ft = ft.merge(
                 atlas[["station_id"] + ha_to_add].drop_duplicates("station_id"),
@@ -616,6 +752,29 @@ def run(start_year=2000, end_year=2025,
     else:
         ha_cols = []
         logger.warning("HydroATLAS not found — static features absent")
+
+    # Encode hydro_source → waterbody_type int (lake=2, river=1, none=0)
+    if "hydro_source" in ft.columns:
+        ft["waterbody_type"] = (
+            ft["hydro_source"].map(_WATERBODY_TYPE_MAP).fillna(0).astype(np.int8))
+        if "waterbody_type" not in ha_cols:
+            ha_cols = list(ha_cols) + ["waterbody_type"]
+
+    # Row-level satellite_mode: 1 if any sensor used stats-mode extraction, else 0
+    _sat_mode_cols = [c for c in ft.columns if c.endswith("_satellite_mode")]
+    if _sat_mode_cols:
+        ft["row_satellite_mode"] = ft[_sat_mode_cols].fillna(0).max(axis=1).astype(np.int8)
+    else:
+        ft["row_satellite_mode"] = np.int8(0)
+
+    # Option 1 sensitivity: keep only point-sampled satellite rows (mode=0)
+    if satellite_sensitivity and ft["row_satellite_mode"].max() > 0:
+        n_before = len(ft)
+        ft = ft[ft["row_satellite_mode"] == 0].copy()
+        logger.info(
+            f"  --satellite-sensitivity: {len(ft):,} point-only rows "
+            f"(dropped {n_before - len(ft):,} stats-mode rows)"
+        )
 
     ft = ft.copy()  # defragment after multi-year concat + merges
 
@@ -637,7 +796,7 @@ def run(start_year=2000, end_year=2025,
     ft = _add_trophic_class(ft)
     ft["n_sensors"] = _sensor_count(ft)
     ft["sample_id"] = ft.index.astype(int)
-    groups       = _get_cv_groups(ft)
+    groups       = _get_cv_groups(ft, countries)
     station_ids  = ft["station_id"].values
     n_splits     = min(5, len(np.unique(groups)))
     model_specs  = _get_models(requested_models)
@@ -658,15 +817,16 @@ def run(start_year=2000, end_year=2025,
                 return []
         return []
 
-    results        = _load_csv("baseline_model_results.csv",
-                               dedup_keys=["target", "model", "feature_set"])
-    trophic_rows   = _load_csv("baseline_trophic_results.csv")
-    rolling_rows   = _load_csv("baseline_rolling_origin.csv")
-    coverage_rows  = _load_csv("baseline_sensor_coverage.csv")
-    quantile_rows  = _load_csv("baseline_quantile_coverage.csv")
-    conformal_rows = _load_csv("baseline_conformal_results.csv")
-    ac_failure_rows= _load_csv("baseline_ac_failure_results.csv")
-    importance_rows= []  # parquet — always recompute (fast)
+    results            = _load_csv("baseline_model_results.csv",
+                                   dedup_keys=["target", "model", "feature_set"])
+    trophic_rows       = _load_csv("baseline_trophic_results.csv")
+    rolling_rows       = _load_csv("baseline_rolling_origin.csv")
+    coverage_rows      = _load_csv("baseline_sensor_coverage.csv")
+    quantile_rows      = _load_csv("baseline_quantile_coverage.csv")
+    conformal_rows     = _load_csv("baseline_conformal_results.csv")
+    ac_failure_rows    = _load_csv("baseline_ac_failure_results.csv")
+    sat_mode_rows      = _load_csv("baseline_satellite_mode_results.csv")
+    importance_rows    = []  # parquet — always recompute (fast)
 
     completed_targets = {r["target"] for r in results} if results else set()
     # When --conformal-only: skip targets only if conformal already covers all
@@ -710,6 +870,10 @@ def run(start_year=2000, end_year=2025,
         y_log = np.log1p(valid[target].values.astype(np.float32))
         sids  = valid["station_id"].values
         grp   = groups[valid.index]
+        # Row-level satellite mode for within-mode z-scoring (Option 3)
+        _vsat_mode_cols = [c for c in valid.columns if c.endswith("_satellite_mode")]
+        sat_modes = (valid[_vsat_mode_cols].fillna(0).max(axis=1).values.astype(np.int32)
+                     if _vsat_mode_cols else None)
         logger.info(f"\n── {target}  ({len(valid):,} samples) ──")
 
         # ── Main spatial CV across feature tiers ──
@@ -725,7 +889,8 @@ def run(start_year=2000, end_year=2025,
                 if mname in ("QuantileLGB_p10", "QuantileLGB_p90"):
                     continue
                 preds = _cv_predict(
-                    (mname, factory, needs_scale), X, y_log, grp, sids, n_splits)
+                    (mname, factory, needs_scale), X, y_log, grp, sids, n_splits,
+                    sat_modes=sat_modes)
                 ok = ~np.isnan(preds)
                 rec = {"target": target, "model": mname, "feature_set": fs,
                        **_metrics(np.expm1(y_log), np.expm1(preds), ok)}
@@ -773,6 +938,26 @@ def run(start_year=2000, end_year=2025,
                                 "target": target, "model": mname,
                                 "feature_set": fs, "ac_flag": flag_label, **m_ac,
                             })
+
+                # Option 3: stratified metrics by satellite_mode and waterbody_type (LGB full)
+                if mname == "LightGBM" and fs == "full":
+                    for strat_col, strat_name in [
+                        ("row_satellite_mode", "satellite_mode"),
+                        ("waterbody_type", "waterbody_type"),
+                    ]:
+                        if strat_col not in valid.columns:
+                            continue
+                        for strat_val in sorted(valid[strat_col].unique()):
+                            mask_st = (valid[strat_col].values == strat_val) & ok
+                            if mask_st.sum() < 10:
+                                continue
+                            m_st = _metrics(np.expm1(y_log), np.expm1(preds), mask_st)
+                            sat_mode_rows.append({
+                                "target": target, "model": mname,
+                                "feature_set": fs, "stratify_by": strat_name,
+                                "stratum": str(strat_val), **m_st,
+                            })
+                    logger.info(f"  Option-3 stratified rows added for {target}/{fs}")
 
         # ── Sensor-coverage ablation (LightGBM full) ──
         # Two views:
@@ -1000,10 +1185,77 @@ def run(start_year=2000, end_year=2025,
         _save_incremental(quantile_rows,  "baseline_quantile_coverage.csv")
         _save_incremental(conformal_rows, "baseline_conformal_results.csv")
         _save_incremental(ac_failure_rows,"baseline_ac_failure_results.csv")
+        _save_incremental(sat_mode_rows,  "baseline_satellite_mode_results.csv")
         if importance_rows:
             pd.DataFrame(importance_rows).to_parquet(
                 OUT_DIR / "baseline_feature_importance.parquet", index=False)
         logger.info(f"  [checkpoint] results saved after {target}")
+
+    # ── Cross-country hold-out evaluation (only when ≥2 countries loaded) ──
+    cross_country_rows = []
+    if len(countries) >= 2 and "country" in ft.columns:
+        logger.info("\n── Cross-country evaluation ──")
+        feat_cols_cc = _select_features(
+            ft, "met_mesan", ha_cols, era5_cols, mesan_cols, pub_alg_cols, sat_cols)
+        if not feat_cols_cc:
+            feat_cols_cc = _select_features(
+                ft, "met", ha_cols, era5_cols, mesan_cols, pub_alg_cols, sat_cols)
+
+        for target in active_targets:
+            if target not in ft.columns:
+                continue
+            valid_cc = ft[ft[target].notna() & (ft[target] > 0)].copy()
+            if valid_cc.empty or "country" not in valid_cc.columns:
+                continue
+            y_cc = np.log1p(valid_cc[target].values.astype(np.float32))
+            X_cc = _fill(valid_cc[feat_cols_cc]) if feat_cols_cc else np.empty((len(valid_cc), 0))
+            if X_cc.shape[1] == 0:
+                continue
+
+            for train_c in countries:
+                for test_c in countries:
+                    if train_c == test_c:
+                        continue
+                    tr_mask = (valid_cc["country"] == train_c).values
+                    va_mask = (valid_cc["country"] == test_c).values
+                    if tr_mask.sum() < 50 or va_mask.sum() < 10:
+                        continue
+                    Xtr, Xva = X_cc[tr_mask], X_cc[va_mask]
+                    ytr, yva = y_cc[tr_mask], y_cc[va_mask]
+
+                    for mname, (factory, needs_scale) in model_specs.items():
+                        if mname in ("QuantileLGB_p10", "QuantileLGB_p90",
+                                     "StationMean", "FT-Transformer"):
+                            continue
+                        try:
+                            m = factory()
+                            Xtr_, Xva_ = Xtr, Xva
+                            if needs_scale:
+                                sc = StandardScaler()
+                                Xtr_ = sc.fit_transform(Xtr_)
+                                Xva_ = sc.transform(Xva_)
+                            m.fit(Xtr_, ytr)
+                            pred = m.predict(Xva_)
+                            m_res = _metrics(np.expm1(yva), np.expm1(pred))
+                            cross_country_rows.append({
+                                "target": target, "model": mname,
+                                "train_country": train_c, "test_country": test_c,
+                                "feature_set": "met_mesan",
+                                **m_res,
+                            })
+                            logger.info(
+                                f"  cross {train_c}→{test_c} {mname} {target}: "
+                                f"RMSE={m_res['rmse']:.3f} R²={m_res['r2']:.3f}"
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                f"  cross {train_c}→{test_c} {mname} {target}: {exc}"
+                            )
+
+        if cross_country_rows:
+            pd.DataFrame(cross_country_rows).to_csv(
+                OUT_DIR / "baseline_cross_country.csv", index=False)
+            logger.info(f"Saved → {OUT_DIR / 'baseline_cross_country.csv'}")
 
     # ── Final save ──
     def _save(df, name):
@@ -1034,6 +1286,7 @@ def run(start_year=2000, end_year=2025,
     _save(quantile_rows,   "baseline_quantile_coverage.csv")
     _save(conformal_rows,  "baseline_conformal_results.csv")
     _save(ac_failure_rows, "baseline_ac_failure_results.csv")
+    _save(sat_mode_rows,   "baseline_satellite_mode_results.csv")
 
     if importance_rows:
         pd.DataFrame(importance_rows).to_parquet(
@@ -1044,9 +1297,13 @@ def run(start_year=2000, end_year=2025,
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Baseline models for NordWQ-26 (CIKM 2026)")
+    parser = argparse.ArgumentParser(
+        description="Baseline models for NordWQ-26 (journal version: SE + FI)"
+    )
     parser.add_argument("--start-year", type=int, default=2000)
     parser.add_argument("--end-year",   type=int, default=2025)
+    parser.add_argument("--countries", default="SE",
+                        help="Comma-separated country codes, e.g. SE or SE,FI")
     parser.add_argument("--models",  nargs="+",
                         default=["mean", "linear", "rf", "xgb", "lgb", "mlp",
                                  "fttrans", "quantile"],
@@ -1061,9 +1318,15 @@ def main():
     parser.add_argument("--max-rows", type=int, default=None,
                         help="Subsample for FT-Transformer (e.g. 100000). "
                              "Applies only to FT-Trans; tree/linear models use full data.")
+    parser.add_argument("--satellite-sensitivity", action="store_true",
+                        help="Option 1 sensitivity run: keep only point-sampled satellite rows "
+                             "(row_satellite_mode=0). Removes all stats-mode rows so results "
+                             "are directly comparable to the pre-stats baseline.")
     args = parser.parse_args()
+    countries = [c.strip().upper() for c in args.countries.split(",") if c.strip()]
     run(args.start_year, args.end_year, args.models, args.max_rows,
-        requested_targets=args.targets, force=args.force)
+        requested_targets=args.targets, force=args.force, countries=countries,
+        satellite_sensitivity=args.satellite_sensitivity)
 
 
 if __name__ == "__main__":

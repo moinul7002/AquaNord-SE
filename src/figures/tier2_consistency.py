@@ -23,7 +23,7 @@ Additional outputs:
          — RMSE/MAE/r/MBE/n per (sensor × variable × AC flag) for paper Table 4.
 
 Usage:
-    python -m src.evaluation.tier2_consistency
+    python -m src.figures.tier2_consistency
     (Requires: SLU MVM re-extracted with fixed codes + satellite stations Parquets)
 """
 
@@ -43,6 +43,23 @@ RAW = Path("data/raw")
 OUT = Path("data/outputs/figures")
 OUT_CSV = Path("data/outputs")
 
+# Country selection. The WQ source and satellite filename prefix differ per
+# country (SE: slu_mvm / "sweden", FI: syke / "finland"), so both are read from
+# COUNTRY_CONFIG rather than hardcoded.
+COUNTRY = "SE"
+
+
+def _set_country(country: str) -> None:
+    global COUNTRY
+    COUNTRY = country.upper()
+
+
+def _cfg():
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from common.config import COUNTRY_CONFIG
+    return COUNTRY_CONFIG[COUNTRY]
+
 MATCHUP_WINDOW_DAYS = 1   # ±1 day default
 
 
@@ -50,7 +67,8 @@ MATCHUP_WINDOW_DAYS = 1   # ±1 day default
 
 def _load_slu_chemistry() -> pd.DataFrame:
     frames = []
-    for p in sorted((RAW / "slu_mvm").glob("slu_mvm_chemistry_*.parquet")):
+    src = _cfg()["source_wq"]
+    for p in sorted((RAW / src).glob(f"{src}_chemistry_*.parquet")):
         frames.append(pd.read_parquet(p))
     if not frames:
         return pd.DataFrame()
@@ -63,7 +81,9 @@ def _load_slu_chemistry() -> pd.DataFrame:
 def _load_satellite(sensor: str) -> pd.DataFrame:
     """Load stations-mode satellite Parquet for a given sensor."""
     frames = []
-    for p in sorted((RAW / "satellite" / "SE").glob(f"sweden_{sensor}_*_stations.parquet")):
+    prefix = _cfg()["sat_prefix"]
+    for p in sorted((RAW / "satellite" / COUNTRY).glob(
+            f"{prefix}_{sensor}_*_stations.parquet")):
         frames.append(pd.read_parquet(p))
     if not frames:
         return pd.DataFrame()
@@ -571,6 +591,11 @@ def _save_stratified_table(slu: pd.DataFrame, modis: pd.DataFrame,
 # ── main ──────────────────────────────────────────────────────────────────────
 
 def main():
+    import argparse
+    ap = argparse.ArgumentParser(description="Tier 2 — cross-modal consistency")
+    ap.add_argument("--country", default="SE", choices=["SE", "FI"])
+    _set_country(ap.parse_args().country)
+    logger.info(f"Country: {COUNTRY}")
     OUT.mkdir(parents=True, exist_ok=True)
 
     logger.info("Loading SLU MVM chemistry")

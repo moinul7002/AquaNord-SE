@@ -17,7 +17,7 @@ Nordic literature — uniquely enabled by the 18,743-station, 25-year dataset:
 Output: data/outputs/figures/fig4_wq_trends.png  (300 dpi)
 
 Usage:
-    python -m src.evaluation.wq_trends
+    python -m src.figures.wq_trends
 """
 
 import logging

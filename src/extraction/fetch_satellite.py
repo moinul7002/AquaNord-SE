@@ -57,7 +57,7 @@ import pandas as pd
 import requests
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
-from common.config import RAW_DIR
+from common.config import RAW_DIR, COUNTRY_CONFIG
 from common.logging_utils import setup_logger
 
 logger = setup_logger("SATELLITE")
@@ -75,16 +75,46 @@ STATION_CSVS = [
     RAW_DIR / "slu_mvm"  / "slu_mvm_stations.csv",
 ]
 
+# Bounding boxes per country [W, S, E, N] — used in stats/lake mode GEE spatial filter
+COUNTRY_BBOX = {
+    "SE": (10.5, 55.0, 24.5, 69.5),   # Sweden
+    "FI": (19.0, 59.5, 31.5, 70.1),   # Finland
+}
 
-def load_stations() -> pd.DataFrame:
+
+def load_stations(country: str = "SE") -> pd.DataFrame:
     """
     Load WQ station coordinates for pixel-level satellite extraction.
 
-    Uses slu_mvm_measured_station_ids.csv (stations with actual chemistry
-    measurements) to stay consistent with src/patches/ and avoid extracting
-    satellite data for stations that have no in-situ WQ labels to join against.
-    Falls back to the full network CSVs if the measured list doesn't exist yet.
+    For SE: uses slu_mvm_measured_station_ids.csv (stations with actual chemistry
+    measurements); falls back to full network CSVs if that file doesn't exist yet.
+    For FI: loads syke_stations.csv (run fetch_syke.py first).
     """
+    if country == "FI":
+        # Prefer the measured list (stations that actually carry chemistry —
+        # 34,499 of 80,615), mirroring the SE path below. Falls back to the full
+        # inventory if build_measured_stations has not been run.
+        fi_csv = RAW_DIR / "syke" / "syke_measured_station_ids.csv"
+        if not fi_csv.exists():
+            fi_csv = RAW_DIR / "syke" / "syke_stations.csv"
+            logger.warning(
+                "syke_measured_station_ids.csv not found — using the full SYKE "
+                "inventory; run src.extraction.build_measured_stations --country FI "
+                "to skip stations with no chemistry")
+        if not fi_csv.exists():
+            raise FileNotFoundError(
+                f"FI station file not found: {fi_csv} — run fetch_syke.py first"
+            )
+        stations = (
+            pd.read_csv(fi_csv, usecols=["station_id", "latitude", "longitude"])
+            .dropna(subset=["latitude", "longitude"])
+            .drop_duplicates("station_id")
+            .reset_index(drop=True)
+        )
+        logger.info(f"Loaded {len(stations)} SYKE stations for FI satellite extraction")
+        return stations
+
+    # SE path
     if MEASURED_STATIONS_CSV.exists():
         stations = pd.read_csv(
             MEASURED_STATIONS_CSV,
@@ -304,7 +334,7 @@ def _gee_image_date_str(ee, img):
     )
 
 
-def _load_lake_polygons_local(ee, stations: pd.DataFrame) -> list:
+def _load_lake_polygons_local(ee, stations: pd.DataFrame, country: str = "SE") -> list:
     """
     Load HydroLAKES polygons from the locally downloaded shapefile
     (HYDROLAKES_DIR / *.shp).  Filters to Sweden, area >= STATS_MIN_LAKE_KM2,
@@ -325,13 +355,13 @@ def _load_lake_polygons_local(ee, stations: pd.DataFrame) -> list:
         raise FileNotFoundError(f"No .shp file found under {HYDROLAKES_DIR}")
     shp_path = shp_files[0]
 
-    w, s, e, n = SWEDEN_BBOX
-    logger.info(f"Reading HydroLAKES from {shp_path.name} (Sweden bbox)…")
+    w, s, e, n = COUNTRY_BBOX.get(country, SWEDEN_BBOX)
+    logger.info(f"Reading HydroLAKES from {shp_path.name} ({country} bbox)…")
     gdf = gpd.read_file(shp_path, bbox=(w, s, e, n))
     gdf = gdf[gdf["Lake_area"] >= STATS_MIN_LAKE_KM2].reset_index(drop=True)
 
     if gdf.empty:
-        raise ValueError("No HydroLAKES features found within Sweden bounding box")
+        raise ValueError(f"No HydroLAKES features found within {country} bounding box")
 
     if gdf.crs is None:
         gdf = gdf.set_crs("EPSG:4326")
@@ -370,7 +400,7 @@ def _load_lake_polygons_local(ee, stations: pd.DataFrame) -> list:
     return lakes
 
 
-def load_lake_polygons_gee(ee, stations: pd.DataFrame) -> list:
+def load_lake_polygons_gee(ee, stations: pd.DataFrame, country: str = "SE") -> list:
     """
     Load Swedish lake polygons, trying sources in priority order:
       1. Local HydroLAKES shapefile  (HYDROLAKES_DIR / *.shp)
@@ -388,12 +418,12 @@ def load_lake_polygons_gee(ee, stations: pd.DataFrame) -> list:
     # 1. Local shapefile (fastest, most reliable when available)
     if any(HYDROLAKES_DIR.glob("**/*.shp")):
         try:
-            return _load_lake_polygons_local(ee, stations)
+            return _load_lake_polygons_local(ee, stations, country=country)
         except Exception as exc:
             logger.warning(f"Local HydroLAKES load failed: {exc}; trying GEE asset…")
 
-    w, s, e, n = SWEDEN_BBOX
-    sweden_geom = ee.Geometry.Rectangle([w, s, e, n])
+    w, s, e, n = COUNTRY_BBOX.get(country, SWEDEN_BBOX)
+    country_geom = ee.Geometry.Rectangle([w, s, e, n])
 
     # 2. GEE sat-io community asset (multiple capitalization variants)
     asset_paths = [
@@ -407,7 +437,7 @@ def load_lake_polygons_gee(ee, stations: pd.DataFrame) -> list:
         try:
             lakes_fc = (
                 ee.FeatureCollection(asset_path)
-                .filterBounds(sweden_geom)
+                .filterBounds(country_geom)
                 .filter(ee.Filter.gte("Lake_area", STATS_MIN_LAKE_KM2))
             )
 
@@ -460,7 +490,7 @@ def load_lake_polygons_gee(ee, stations: pd.DataFrame) -> list:
                 })
             
             if lakes:
-                logger.info(f"HydroLAKES: {len(lakes)} Swedish lakes with monitoring stations loaded")
+                logger.info(f"HydroLAKES: {len(lakes)} {country} lakes with monitoring stations loaded")
                 return lakes
         except Exception as exc:
             last_exc = exc
@@ -472,10 +502,10 @@ def load_lake_polygons_gee(ee, stations: pd.DataFrame) -> list:
         f"HydroLAKES unavailable (last error: {last_exc}); "
         "falling back to JRC Global Surface Water vectorization."
     )
-    return _load_lake_polygons_jrc(ee, stations)
+    return _load_lake_polygons_jrc(ee, stations, country=country)
 
 
-def _load_lake_polygons_jrc(ee, stations: pd.DataFrame) -> list:
+def _load_lake_polygons_jrc(ee, stations: pd.DataFrame, country: str = "SE") -> list:
     """
     Derive lake polygons from JRC Global Surface Water (occurrence >= 80%).
 
@@ -485,16 +515,16 @@ def _load_lake_polygons_jrc(ee, stations: pd.DataFrame) -> list:
 
     JRC/GSW1_4/GlobalSurfaceWater is a first-party GEE dataset — always accessible.
     """
-    w, s, e, n = SWEDEN_BBOX
-    sweden_geom = ee.Geometry.Rectangle([w, s, e, n])
+    w, s, e, n = COUNTRY_BBOX.get(country, SWEDEN_BBOX)
+    country_geom = ee.Geometry.Rectangle([w, s, e, n])
 
     jrc = ee.Image("JRC/GSW1_4/GlobalSurfaceWater").select("occurrence")
     permanent = jrc.gte(80).selfMask()
 
-    # Vectorize at 500 m (matches MODIS; bestEffort avoids timeout over Sweden)
+    # Vectorize at 500 m (matches MODIS; bestEffort avoids timeout over country bbox)
     water_polys = permanent.reduceToVectors(
         reducer=ee.Reducer.countEvery(),
-        geometry=sweden_geom,
+        geometry=country_geom,
         scale=500,
         maxPixels=int(1e9),
         bestEffort=True,
@@ -733,7 +763,7 @@ _MODIS_BAND_LABELS = {
 
 def extract_modis_year(
     year: int, mode: str = "stats", stations: Optional[pd.DataFrame] = None,
-    lake_polygons: Optional[list] = None,
+    lake_polygons: Optional[list] = None, country: str = "SE",
 ) -> pd.DataFrame:
     """Extract MODIS Terra + Aqua for one year via GEE.
 
@@ -754,7 +784,7 @@ def extract_modis_year(
             logger.error("mode=stations requires a non-empty stations DataFrame")
             return pd.DataFrame()
         all_rows = []
-        w, s, e, n = SWEDEN_UNION_BBOX
+        w, s, e, n = COUNTRY_BBOX.get(country, SWEDEN_BBOX)
         union_geom = ee.Geometry.Rectangle([w, s, e, n])
         for collection_id, sensor_name in [
             ("MODIS/061/MOD09GA", "modis_terra"),
@@ -928,7 +958,7 @@ LANDSAT_COLLECTIONS = {
 
 def extract_landsat_year(
     year: int, mode: str = "stats", stations: Optional[pd.DataFrame] = None,
-    lake_polygons: Optional[list] = None,
+    lake_polygons: Optional[list] = None, country: str = "SE",
 ) -> pd.DataFrame:
     """Extract Landsat 7/8/9 for one year via GEE.
 
@@ -957,7 +987,7 @@ def extract_landsat_year(
         if stations is None or stations.empty:
             logger.error("mode=stations requires a non-empty stations DataFrame")
             return pd.DataFrame()
-        w, s, e, n = SWEDEN_UNION_BBOX
+        w, s, e, n = COUNTRY_BBOX.get(country, SWEDEN_BBOX)
         union_geom = ee.Geometry.Rectangle([w, s, e, n])
         all_rows = []
         for ls_name, ls_cfg in LANDSAT_COLLECTIONS.items():
@@ -1120,7 +1150,7 @@ def extract_landsat_year(
 
 def extract_sentinel1_year(
     year: int, mode: str = "stats", stations: Optional[pd.DataFrame] = None,
-    lake_polygons: Optional[list] = None,
+    lake_polygons: Optional[list] = None, country: str = "SE",
 ) -> pd.DataFrame:
     """Extract Sentinel-1 IW GRD for one year via GEE.
 
@@ -1157,7 +1187,7 @@ def extract_sentinel1_year(
         if stations is None or stations.empty:
             logger.error("mode=stations requires a non-empty stations DataFrame")
             return pd.DataFrame()
-        w, s, e, n = SWEDEN_UNION_BBOX
+        w, s, e, n = COUNTRY_BBOX.get(country, SWEDEN_BBOX)
         union_geom = ee.Geometry.Rectangle([w, s, e, n])
         all_rows = []
         logger.info(f"  GEE sentinel1 stations {year}")
@@ -1322,7 +1352,7 @@ _S2_BANDS    = _S2_SR_BANDS + ["SCL"]   # L2A: include SCL for cloud/water maski
 
 def extract_sentinel2_year(
     year: int, mode: str = "stats", stations: Optional[pd.DataFrame] = None,
-    lake_polygons: Optional[list] = None,
+    lake_polygons: Optional[list] = None, country: str = "SE",
 ) -> pd.DataFrame:
     """Extract Sentinel-2 MSI for one year via GEE.
 
@@ -1384,7 +1414,7 @@ def extract_sentinel2_year(
         if stations is None or stations.empty:
             logger.error("mode=stations requires a non-empty stations DataFrame")
             return pd.DataFrame()
-        w, s, e, n = SWEDEN_UNION_BBOX
+        w, s, e, n = COUNTRY_BBOX.get(country, SWEDEN_BBOX)
         union_geom = ee.Geometry.Rectangle([w, s, e, n])
         logger.info(f"  GEE sentinel2 ({product_level}) stations {year}")
         all_rows = []
@@ -1935,13 +1965,29 @@ def _extract_olci_lake(zf: zipfile.ZipFile, lake_bbox: tuple) -> Optional[dict]:
     bad   = (flags & (_WQSF_SNOW_ICE | _WQSF_AC_FAIL | _WQSF_INVALID)) != 0
     valid = lake_mask & water & ~cloud & ~bad
 
+    # Fallback: rivers / small water bodies are often not flagged as WATER by OLCI
+    # at 300 m resolution. Drop the water-flag requirement but keep cloud + bad masks.
+    water_flagged = True
+    if valid.sum() < 10:
+        valid_loose = lake_mask & ~cloud & ~bad
+        if valid_loose.sum() >= 10:
+            valid = valid_loose
+            water_flagged = False
+
     n_valid = int(valid.sum())
     cloud_frac = float((lake_mask & cloud).sum()) / max(n_lake, 1)
 
     if n_valid < 10:
         return None
 
-    result: dict = {"n_valid_pixels": n_valid, "cloud_frac": cloud_frac}
+    result: dict = {"n_valid_pixels": n_valid, "n_total_pixels": n_lake,
+                    "pixel_survival_rate": n_valid / max(n_lake, 1),
+                    "cloud_frac": cloud_frac, "water_flag_used": water_flagged}
+
+    def _safe_mean(arr, mask):
+        vals = arr[mask]
+        finite = vals[np.isfinite(vals)]
+        return float(finite.mean()) if finite.size > 0 else np.nan
 
     # L2 WQ products — Kd490 is in trsp.nc as KD490_M07 (not kd490_m07.nc)
     for col_name, nc_file, var_name in [
@@ -1954,8 +2000,7 @@ def _extract_olci_lake(zf: zipfile.ZipFile, lake_bbox: tuple) -> Optional[dict]:
         if ds is not None:
             var = var_name if (var_name and var_name in ds.data_vars) \
                   else list(ds.data_vars)[0]
-            arr = ds[var].values
-            result[col_name] = float(np.nanmean(arr[valid]))
+            result[col_name] = _safe_mean(ds[var].values, valid)
             ds.close()
         else:
             result[col_name] = np.nan
@@ -1965,8 +2010,7 @@ def _extract_olci_lake(zf: zipfile.ZipFile, lake_bbox: tuple) -> Optional[dict]:
         ds = _read_nc(f"{band_name}_reflectance.nc")
         col_name = f"rw_{band_name.lower()}_{wl}nm"
         if ds is not None:
-            arr = ds[list(ds.data_vars)[0]].values
-            result[col_name] = float(np.nanmean(arr[valid]))
+            result[col_name] = _safe_mean(ds[list(ds.data_vars)[0]].values, valid)
             ds.close()
         else:
             result[col_name] = np.nan
@@ -2014,6 +2058,7 @@ def extract_sentinel3_year(
     mode: str = "stats",
     lake_polygons: Optional[list] = None,
     stations: Optional[pd.DataFrame] = None,
+    country: str = "SE",
 ) -> pd.DataFrame:
     """
     Download and extract S3 OLCI WFR for one year via CDSE.
@@ -2042,8 +2087,9 @@ def extract_sentinel3_year(
         if lake_polygons is None:
             lake_polygons = _fallback_lakes()
 
-    logger.info(f"  S3 OLCI {year}: searching products over Sweden bbox...")
-    products = _search_olci_wfr(SWEDEN_UNION_BBOX, year)
+    search_bbox = COUNTRY_BBOX.get(country, SWEDEN_BBOX)
+    logger.info(f"  S3 OLCI {year}: searching products over {country} bbox...")
+    products = _search_olci_wfr(search_bbox, year)
     logger.info(f"  S3 OLCI {year}: {len(products)} products found")
 
     # ── Season filter: keep only May–Oct (ice-free) ───────────────────────────
@@ -2172,14 +2218,24 @@ def extract_sentinel3_year(
 
 # ── Output ────────────────────────────────────────────────────────────────────
 
-def save_year(df: pd.DataFrame, sensor: str, year: int, suffix: str = "") -> None:
+def save_year(df: pd.DataFrame, sensor: str, year: int,
+              suffix: str = "", country: str = "SE") -> None:
     if df.empty:
         logger.warning(f"  {sensor} {year}: no data to save")
         return
-    SAT_DIR.mkdir(parents=True, exist_ok=True)
-    out_path = SAT_DIR / f"sweden_{sensor}_{year}{suffix}.parquet"
+    prefix = COUNTRY_CONFIG[country]["sat_prefix"]
+    # Stats mode:    data/raw/satellite/{country}/{sensor}/stats/
+    # Stations mode: data/raw/satellite/{country}/{sensor}/stations/
+    if suffix == "_stats":
+        out_dir = RAW_DIR / "satellite" / country / sensor / "stats"
+    elif suffix == "_stations":
+        out_dir = RAW_DIR / "satellite" / country / sensor / "stations"
+    else:
+        out_dir = RAW_DIR / "satellite" / country
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"{prefix}_{sensor}_{year}{suffix}.parquet"
     df.to_parquet(out_path, index=False)
-    id_col = "station_id" if "station_id" in df.columns else "lake_id"
+    id_col   = "station_id" if "station_id" in df.columns else "lake_id"
     id_label = "stations" if id_col == "station_id" else "lakes"
     logger.info(
         f"  {sensor} {year}: saved {len(df)} rows "
@@ -2198,7 +2254,8 @@ _SENSOR_EXTRACTORS = {
 }
 
 
-def run(sensor: str, start_year: int, end_year: int, mode: str = "stats") -> None:
+def run(sensor: str, start_year: int, end_year: int,
+        mode: str = "stats", country: str = "SE") -> None:
     if sensor not in _SENSOR_EXTRACTORS:
         logger.error(f"Unknown sensor '{sensor}'. Choose from: {list(_SENSOR_EXTRACTORS)}")
         return
@@ -2212,25 +2269,32 @@ def run(sensor: str, start_year: int, end_year: int, mode: str = "stats") -> Non
 
     if mode == "stations":
         try:
-            stations = load_stations()
-            logger.info(f"  stations mode: {len(stations)} stations loaded")
+            stations = load_stations(country)
+            logger.info(f"  stations mode: {len(stations)} stations loaded ({country})")
         except FileNotFoundError as exc:
             logger.error(str(exc))
             return
 
     if mode == "stats" and sensor != "sentinel3":
         # S3 stats mode loads its own lake list inside extract_sentinel3_year
-        _monitor_stations = load_stations()
+        _monitor_stations = load_stations(country)
         ee = _gee_init()
-        lake_polygons = load_lake_polygons_gee(ee, _monitor_stations)
-        logger.info(f"  stats mode: {len(lake_polygons)} monitored lakes (HydroLAKES)")
+        lake_polygons = load_lake_polygons_gee(ee, _monitor_stations, country=country)
+        logger.info(f"  stats mode: {len(lake_polygons)} monitored lakes (HydroLAKES, {country})")
 
-    suffix = "_stations" if mode == "stations" else ""
-    logger.info(f"Starting {sensor} ({mode}) extraction {start_year}–{end_year}")
+    if mode == "stations":
+        suffix  = "_stations"
+        out_dir = RAW_DIR / "satellite" / country / sensor / "stations"
+    else:
+        suffix  = "_stats"
+        out_dir = RAW_DIR / "satellite" / country / sensor / "stats"
+    prefix = COUNTRY_CONFIG[country]["sat_prefix"]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    logger.info(f"Starting {sensor} ({mode}) extraction {start_year}–{end_year} [{country}]")
 
     for year in range(start_year, end_year + 1):
-        out_path     = SAT_DIR / f"sweden_{sensor}_{year}{suffix}.parquet"
-        out_path_old = SAT_DIR / f"sweden_{sensor}{suffix}_{year}.parquet"
+        out_path     = out_dir / f"{prefix}_{sensor}_{year}{suffix}.parquet"
+        out_path_old = out_dir / f"{prefix}_{sensor}{suffix}_{year}.parquet"
         if out_path.exists() or out_path_old.exists():
             logger.info(f"  {sensor} {year}: already exists, skipping")
             continue
@@ -2238,12 +2302,12 @@ def run(sensor: str, start_year: int, end_year: int, mode: str = "stats") -> Non
         logger.info(f"  Processing {sensor} {year}...")
         if sensor == "sentinel3":
             df = extract_fn(year, mode=mode, stations=stations,
-                            lake_polygons=lake_polygons)
+                            lake_polygons=lake_polygons, country=country)
         elif mode == "stations":
-            df = extract_fn(year, mode=mode, stations=stations)
+            df = extract_fn(year, mode=mode, stations=stations, country=country)
         else:
             df = extract_fn(year, lake_polygons=lake_polygons)
-        save_year(df, sensor, year, suffix=suffix)
+        save_year(df, sensor, year, suffix=suffix, country=country)
 
     logger.info(f"{sensor} ({mode}) extraction complete")
 
@@ -2272,8 +2336,12 @@ def main():
             "           Requires smhi_hydroobs_stations.csv and slu_mvm_stations.csv."
         ),
     )
+    parser.add_argument("--country", default="SE",
+                        choices=list(COUNTRY_CONFIG),
+                        help="Country code: SE (default) or FI")
     args = parser.parse_args()
-    run(sensor=args.sensor, start_year=args.start_year, end_year=args.end_year, mode=args.mode)
+    run(sensor=args.sensor, start_year=args.start_year, end_year=args.end_year,
+        mode=args.mode, country=args.country)
 
 
 if __name__ == "__main__":

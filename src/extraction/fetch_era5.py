@@ -43,29 +43,34 @@ import numpy as np
 import pandas as pd
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
-from common.config import RAW_DIR
+from common.config import RAW_DIR, PROCESSED_DIR, COUNTRY_CONFIG
 from common.logging_utils import setup_logger
 
 logger = setup_logger("ERA5")
 
-ERA5_DIR = RAW_DIR / "era5"
+ERA5_DIR = PROCESSED_DIR / "era5"
 
 # Nordic domain bbox: covers Sweden + Finland + surrounding area
 NORDIC_BBOX = [71, 10, 55, 32]   # [N, W, S, E] in EPSG:4326
 
-# Station CSV files to load (Sweden WQ monitoring network)
-STATION_CSVS = [
-    RAW_DIR / "hydroobs"   / "smhi_hydroobs_stations.csv",
-    RAW_DIR / "slu_mvm"    / "slu_mvm_stations.csv",
+# SE station CSVs (legacy default)
+_SE_STATION_CSVS = [
+    RAW_DIR / "hydroobs" / "smhi_hydroobs_stations.csv",
+    RAW_DIR / "slu_mvm"  / "slu_mvm_stations.csv",
 ]
 
 
 # ── Station loading ───────────────────────────────────────────────────────────
 
-def load_stations() -> pd.DataFrame:
-    """Load and merge all Sweden WQ station locations."""
+def load_stations(country: str = "SE") -> pd.DataFrame:
+    """Load WQ station locations for the given country."""
+    if country == "FI":
+        csvs = [RAW_DIR / "syke" / "syke_stations.csv"]
+    else:
+        csvs = _SE_STATION_CSVS
+
     frames = []
-    for p in STATION_CSVS:
+    for p in csvs:
         if p.exists():
             df = pd.read_csv(p, usecols=["station_id", "latitude", "longitude"])
             df["source"] = p.stem
@@ -74,15 +79,25 @@ def load_stations() -> pd.DataFrame:
             logger.warning(f"Station CSV not found: {p}")
 
     if not frames:
-        raise FileNotFoundError("No station CSVs found — run HydObs and SLU MVM extractors first")
+        raise FileNotFoundError(
+            f"No station CSVs found for country={country} — "
+            "run the appropriate extractor first"
+        )
 
     stations = pd.concat(frames, ignore_index=True)
     stations = stations.dropna(subset=["latitude", "longitude"])
 
-    # Keep one record per unique grid cell (~0.1° resolution)
-    stations["lat_r"] = stations["latitude"].round(1)
-    stations["lon_r"] = stations["longitude"].round(1)
-    stations = stations.drop_duplicates(subset=["lat_r", "lon_r"]).drop(columns=["lat_r", "lon_r"])
+    # ERA5-Land is a ~0.1° grid, so an extraction is per grid cell, not per
+    # station. Key it that way rather than by a representative station_id:
+    #   - stations sharing a cell are no longer silently dropped (the caller
+    #     maps every station back onto its cell at join time), and
+    #   - SMHI HydroObs and SLU MVM share an id namespace by accident (524 ids,
+    #     a median 491 km apart). Keyed by station_id, an id holding two cells
+    #     made the land/single-level merge below a 2x2 cross product mixing two
+    #     distant cells' weather. Cell ids cannot collide.
+    stations["cell_id"] = (stations["latitude"].round(1).astype(str) + "_" +
+                           stations["longitude"].round(1).astype(str))
+    stations = stations.drop_duplicates(subset=["cell_id"])
 
     # Clip to Nordic bbox
     n, w, s, e = NORDIC_BBOX
@@ -91,7 +106,7 @@ def load_stations() -> pd.DataFrame:
         (stations["longitude"] >= w) & (stations["longitude"] <= e)
     ].reset_index(drop=True)
 
-    logger.info(f"Loaded {len(stations)} unique station grid-cells from {len(frames)} CSVs")
+    logger.info(f"Loaded {len(stations)} unique station grid-cells for {country}")
     return stations
 
 
@@ -205,10 +220,11 @@ def _aggregate_daily(nc_path: str) -> "xr.Dataset":
     if lmlt_var:
         daily_vars["lmlt_c"] = ds[lmlt_var].resample(time="1D").mean() - 273.15
 
-    ds.close()
-
     import xarray as xr
-    return xr.Dataset(daily_vars)
+    result = xr.Dataset(daily_vars)
+    result.load()   # materialize before close — prevents WinError 32 on temp file cleanup
+    ds.close()
+    return result
 
 
 def _aggregate_daily_sl(nc_path: str) -> "xr.Dataset":
@@ -228,6 +244,7 @@ def _aggregate_daily_sl(nc_path: str) -> "xr.Dataset":
         return xr.Dataset()
 
     daily = xr.Dataset({"tcc_frac": ds[tcc_var].resample(time="1D").mean()})
+    daily.load()    # materialize before close — prevents WinError 32 on temp file cleanup
     ds.close()
     return daily
 
@@ -236,9 +253,9 @@ def _aggregate_daily_sl(nc_path: str) -> "xr.Dataset":
 
 def _extract_at_stations(daily_ds: "xr.Dataset", stations: pd.DataFrame) -> pd.DataFrame:
     """
-    Extract ERA5 daily values at each station location using nearest grid point.
+    Extract ERA5 daily values at each grid cell using nearest grid point.
 
-    Returns a DataFrame with columns: station_id, date, <era5_vars...>
+    Returns a DataFrame with columns: cell_id, date, <era5_vars...>
     """
     if daily_ds is None or len(daily_ds.data_vars) == 0:
         return pd.DataFrame()
@@ -252,7 +269,6 @@ def _extract_at_stations(daily_ds: "xr.Dataset", stations: pd.DataFrame) -> pd.D
         lat_idx = int(np.argmin(np.abs(lats - st["latitude"])))
         lon_idx = int(np.argmin(np.abs(lons - st["longitude"])))
 
-        rec = {"station_id": st["station_id"]}
         station_vals = {}
         for var in daily_ds.data_vars:
             try:
@@ -262,7 +278,7 @@ def _extract_at_stations(daily_ds: "xr.Dataset", stations: pd.DataFrame) -> pd.D
                 station_vals[var] = np.full(len(dates), np.nan)
 
         for i, d in enumerate(dates):
-            row = {"station_id": st["station_id"], "date": d.date()}
+            row = {"cell_id": st["cell_id"], "date": d.date()}
             for var, arr in station_vals.items():
                 row[var] = float(arr[i]) if i < len(arr) else np.nan
             rows.append(row)
@@ -272,11 +288,14 @@ def _extract_at_stations(daily_ds: "xr.Dataset", stations: pd.DataFrame) -> pd.D
 
 # ── Main extraction loop ──────────────────────────────────────────────────────
 
-def run(start_year: int = 2000, end_year: int = 2025) -> None:
-    ERA5_DIR.mkdir(parents=True, exist_ok=True)
+def run(start_year: int = 2000, end_year: int = 2025,
+        country: str = "SE") -> None:
+    country_dir = ERA5_DIR / country
+    country_dir.mkdir(parents=True, exist_ok=True)
+    prefix = COUNTRY_CONFIG[country]["era5_prefix"]
 
     try:
-        stations = load_stations()
+        stations = load_stations(country)
     except FileNotFoundError as exc:
         logger.error(str(exc))
         return
@@ -284,7 +303,9 @@ def run(start_year: int = 2000, end_year: int = 2025) -> None:
     c = _cds_client()
 
     for year in range(start_year, end_year + 1):
-        out_path = ERA5_DIR / f"era5_sweden_{year}.parquet"
+        cells_dir = country_dir / "cells"
+        cells_dir.mkdir(parents=True, exist_ok=True)
+        out_path = cells_dir / f"era5_{prefix}_{year}_cells.parquet"
         if out_path.exists():
             logger.info(f"  {year}: already exists, skipping")
             continue
@@ -293,57 +314,52 @@ def run(start_year: int = 2000, end_year: int = 2025) -> None:
         year_frames = []
 
         for month in range(1, 13):
-            logger.info(f"  {year}-{month:02d}: downloading ERA5-Land...")
-
-            with tempfile.NamedTemporaryFile(suffix=".nc", delete=False) as f:
-                land_tmp = f.name
-            with tempfile.NamedTemporaryFile(suffix=".nc", delete=False) as f:
-                sl_tmp = f.name
-
             try:
-                ok_land = _download_era5land(c, year, month, land_tmp)
-                ok_sl   = _download_era5sl(c, year, month, sl_tmp)
+                with tempfile.TemporaryDirectory() as tmp:
+                    land_nc = Path(tmp) / "land.nc"
+                    sl_nc   = Path(tmp) / "sl.nc"
 
-                if not ok_land:
-                    logger.warning(f"  {year}-{month:02d}: ERA5-Land download failed, skipping month")
-                    continue
+                    logger.info(f"  {year}-{month:02d}: downloading ERA5-Land...")
+                    ok_land = _download_era5land(c, year, month, str(land_nc))
+                    ok_sl   = _download_era5sl(c, year, month, str(sl_nc))
 
-                daily_land = _aggregate_daily(land_tmp)
-                df_land = _extract_at_stations(daily_land, stations)
+                    if not ok_land:
+                        logger.warning(f"  {year}-{month:02d}: ERA5-Land download failed, skipping month")
+                        continue
 
-                # ERA5-Land (0.1°) and ERA5-SL (0.25°) grids differ — extract
-                # at stations separately and join DataFrames to avoid grid mismatch NaNs
-                if ok_sl:
-                    daily_sl = _aggregate_daily_sl(sl_tmp)
-                    df_sl = _extract_at_stations(daily_sl, stations)
-                    if not df_sl.empty and not df_land.empty:
-                        month_df = df_land.merge(
-                            df_sl, on=["station_id", "date"], how="left"
-                        )
+                    daily_land = _aggregate_daily(str(land_nc))
+                    df_land    = _extract_at_stations(daily_land, stations)
+
+                    # ERA5-Land (0.1°) and ERA5-SL (0.25°) grids differ — extract
+                    # at stations separately and join to avoid grid mismatch NaNs
+                    if ok_sl:
+                        daily_sl = _aggregate_daily_sl(str(sl_nc))
+                        df_sl    = _extract_at_stations(daily_sl, stations)
+                        if not df_sl.empty and not df_land.empty:
+                            month_df = df_land.merge(df_sl, on=["cell_id", "date"], how="left")
+                        else:
+                            month_df = df_land
                     else:
                         month_df = df_land
-                else:
-                    month_df = df_land
 
-                if not month_df.empty:
-                    year_frames.append(month_df)
-                    logger.info(f"  {year}-{month:02d}: extracted {len(month_df)} station-days")
+                    if not month_df.empty:
+                        year_frames.append(month_df)
+                        logger.info(f"  {year}-{month:02d}: extracted {len(month_df)} station-days")
 
-            finally:
-                for p in (land_tmp, sl_tmp):
-                    try:
-                        os.unlink(p)
-                    except Exception:
-                        pass
+            except Exception as exc:
+                logger.warning(f"  {year}-{month:02d}: {exc}")
 
         if year_frames:
             year_df = pd.concat(year_frames, ignore_index=True)
             year_df["date"] = pd.to_datetime(year_df["date"])
-            year_df = year_df.sort_values(["station_id", "date"]).reset_index(drop=True)
+            # Matches era5_station_remap's schema: freshly extracted cells are
+            # never reconstructed, so nothing here is ambiguous.
+            year_df["cell_ambiguous"] = False
+            year_df = year_df.sort_values(["cell_id", "date"]).reset_index(drop=True)
             year_df.to_parquet(out_path, index=False)
             logger.info(
                 f"  {year}: saved {len(year_df)} rows "
-                f"({year_df['station_id'].nunique()} stations) → {out_path}"
+                f"({year_df['cell_id'].nunique()} grid cells) → {out_path}"
             )
         else:
             logger.warning(f"  {year}: no data extracted")
@@ -354,11 +370,14 @@ def run(start_year: int = 2000, end_year: int = 2025) -> None:
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
 def main():
-    parser = argparse.ArgumentParser(description="ERA5-Land extractor (SW-STEP-4)")
+    parser = argparse.ArgumentParser(description="ERA5-Land extractor (SW-STEP-4 / FI-STEP-3)")
     parser.add_argument("--start-year", type=int, default=2000)
     parser.add_argument("--end-year",   type=int, default=2025)
+    parser.add_argument("--country",    default="SE",
+                        choices=list(COUNTRY_CONFIG),
+                        help="Country code: SE (default) or FI")
     args = parser.parse_args()
-    run(start_year=args.start_year, end_year=args.end_year)
+    run(start_year=args.start_year, end_year=args.end_year, country=args.country)
 
 
 if __name__ == "__main__":

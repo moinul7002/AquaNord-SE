@@ -34,8 +34,9 @@ from scipy import stats
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-RAW     = Path("data/raw")
-INTERIM = Path("data/interim/SE")
+RAW       = Path("data/raw")
+PROCESSED = Path("data/processed")
+INTERIM   = Path("data/interim/SE")
 OUT     = Path("data/outputs/tables")
 
 
@@ -62,19 +63,21 @@ def _load_chemistry() -> pd.DataFrame:
 
 
 def _load_era5_lmlt() -> pd.DataFrame:
-    frames = []
-    for y in range(2000, 2026):
-        p = RAW / "era5" / f"era5_sweden_{y}.parquet"
-        if p.exists():
-            df = pd.read_parquet(p, columns=["station_id", "date", "lmlt_c"])
-            df = df.dropna(subset=["lmlt_c"])
-            frames.append(df)
-    if not frames:
+    """ERA5 lake mixing-layer temperature keyed by grid cell.
+
+    Reads the corrected cell-keyed extraction; chemistry joins it on the
+    station's cell (see make_table3). The old station-keyed files covered one
+    representative station per cell and cross-joined colliding station ids.
+    """
+    from src.processing.era5_station_remap import load_cell_series
+
+    df = load_cell_series("SE", ["lmlt_c"])
+    if df.empty:
+        logger.warning("No cell-keyed ERA5 found — run src.processing.era5_station_remap")
         return pd.DataFrame()
-    df = pd.concat(frames, ignore_index=True)
-    df["station_id"] = df["station_id"].astype(str)
-    df["date"]       = pd.to_datetime(df["date"])
-    df["month"]      = df["date"].dt.month
+    df = df.dropna(subset=["lmlt_c"]).copy()
+    df["date"]  = pd.to_datetime(df["date"])
+    df["month"] = df["date"].dt.month
     return df
 
 
@@ -260,9 +263,11 @@ def make_table3(era5: pd.DataFrame, chem: pd.DataFrame,
         ice_free["date_str"] = pd.to_datetime(ice_free["sampling_date"]).dt.date.astype(str)
         era5["date_str"]     = era5["date"].dt.date.astype(str)
 
+        from src.processing.era5_station_remap import add_cell_id
+        ice_free = add_cell_id(ice_free, "SE").dropna(subset=["cell_id"])
         merged = ice_free.merge(
-            era5[["station_id", "date_str", "lmlt_c"]],
-            on=["station_id", "date_str"], how="inner"
+            era5[["cell_id", "date_str", "lmlt_c"]],
+            on=["cell_id", "date_str"], how="inner"
         ).dropna(subset=["water_temp_c", "lmlt_c"])
 
         if not atlas.empty:

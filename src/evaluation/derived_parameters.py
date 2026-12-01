@@ -12,33 +12,49 @@ Derived parameters:
   7. Water retention time (τ)         — Vol_total / mean_annual_discharge  (days)
 
 Output:
-    data/interim/SE/derived_wq_params.parquet   — one row per station
-    data/interim/SE/derived_wq_timeseries.parquet — one row per (station, year)
+    data/interim/{COUNTRY}/derived_wq_params.parquet     — one row per station
+    data/interim/{COUNTRY}/derived_wq_timeseries.parquet — one row per (station, year)
+
+Source-dependent availability: SYKE (FI) carries no secchi_m or abs436, so
+tsi_secchi, the secchi-from-turbidity estimate and the CDOM E4:E6 / spectral
+slope terms are absent for FI. Every derivation below is guarded on column
+presence, so the outputs simply carry fewer columns rather than failing.
 
 Usage:
     python -m src.evaluation.derived_parameters
+    python -m src.evaluation.derived_parameters --country FI
 """
 
+import argparse
 import logging
+import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from common.config import COUNTRY_CONFIG
+
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-RAW     = Path("data/raw")
-INTERIM = Path("data/interim/SE")
-OUT     = Path("data/outputs/figures")
+RAW = Path("data/raw")
+OUT = Path("data/outputs/figures")
+
+
+def _interim(country: str) -> Path:
+    return Path(f"data/interim/{country}")
 
 
 # ── loaders ───────────────────────────────────────────────────────────────────
 
-def load_chemistry(years=range(2000, 2026)) -> pd.DataFrame:
+def load_chemistry(country: str = "SE", years=range(2000, 2026)) -> pd.DataFrame:
+    """In-situ chemistry for the country's WQ source of record (SLU MVM / SYKE)."""
+    cfg = COUNTRY_CONFIG[country]
     frames = []
     for y in years:
-        p = RAW / "slu_mvm" / f"slu_mvm_chemistry_{y}.parquet"
+        p = RAW / cfg["source_wq"] / cfg["chemistry_pattern"].format(year=y)
         if p.exists():
             df = pd.read_parquet(p)
             df["year"] = y
@@ -62,8 +78,8 @@ def load_hydroobs_discharge() -> pd.DataFrame:
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
 
-def load_hydroatlas() -> pd.DataFrame:
-    path = RAW / "hydroatlas" / "hydroatlas_station_covariates_SE.parquet"
+def load_hydroatlas(country: str = "SE") -> pd.DataFrame:
+    path = RAW / "hydroatlas" / f"hydroatlas_station_covariates_{country}.parquet"
     cols = ["station_id", "hydro_source", "Lake_area", "Vol_total",
             "Depth_avg", "Wshd_area", "dis_m3_pyr", "for_pc_use", "crp_pc_use"]
     available = [c for c in cols
@@ -240,10 +256,10 @@ def derive_station_parameters(chem: pd.DataFrame, atlas: pd.DataFrame) -> pd.Dat
         "np_molar_ratio", "chla_tp_ratio",
         "tsi", "tsi_chla", "tsi_tp", "tsi_secchi",
     ] if c in chem.columns}
-    agg_cols["sample_id"] = "count"
-
+    # Count rows directly — SLU MVM has a sample_id column and SYKE does not.
     station_params = chem.groupby("station_id").agg(agg_cols).reset_index()
-    station_params = station_params.rename(columns={"sample_id": "n_samples"})
+    counts = chem.groupby("station_id").size().rename("n_samples").reset_index()
+    station_params = station_params.merge(counts, on="station_id", how="left")
 
     # Join atlas covariates
     station_params = station_params.merge(
@@ -311,23 +327,34 @@ def derive_annual_timeseries(chem: pd.DataFrame) -> pd.DataFrame:
         "np_molar_ratio", "chla_tp_ratio",
         "tsi", "tsi_chla", "tsi_tp", "tsi_secchi",
     ] if c in chem.columns}
-    agg_cols["sample_id"] = "count"
-
     ts = chem.groupby(["station_id", "year"]).agg(agg_cols).reset_index()
-    ts = ts.rename(columns={"sample_id": "n_samples"})
+    counts = (chem.groupby(["station_id", "year"]).size()
+                  .rename("n_samples").reset_index())
+    ts = ts.merge(counts, on=["station_id", "year"], how="left")
     return ts
 
 
 # ── main ──────────────────────────────────────────────────────────────────────
 
 def main():
-    INTERIM.mkdir(parents=True, exist_ok=True)
+    ap = argparse.ArgumentParser(
+        description="Derive WQ parameters (TSI, N:P, DO deficit, CDOM) per station")
+    ap.add_argument("--country", default="SE", choices=sorted(COUNTRY_CONFIG))
+    ap.add_argument("--start-year", type=int, default=2000)
+    ap.add_argument("--end-year",   type=int, default=2025)
+    args = ap.parse_args()
+
+    country = args.country
+    interim = _interim(country)
+    interim.mkdir(parents=True, exist_ok=True)
     OUT.mkdir(parents=True, exist_ok=True)
 
-    logger.info("Loading SLU MVM chemistry")
-    chem = load_chemistry()
+    src = COUNTRY_CONFIG[country]["source_wq"].upper()
+    logger.info(f"Loading {src} chemistry for {country}")
+    chem = load_chemistry(country, range(args.start_year, args.end_year + 1))
     if chem.empty:
-        logger.error("No chemistry data found — run fetch_slu_mvm first")
+        logger.error(f"No chemistry data found for {country} — "
+                     f"run the {src} extractor first")
         return
 
     logger.info(f"Chemistry: {len(chem):,} rows, {chem['station_id'].nunique():,} stations")
@@ -340,17 +367,17 @@ def main():
         logger.info(f"  {col}: {n:,} non-null values")
 
     logger.info("Loading HydroATLAS")
-    atlas = load_hydroatlas()
+    atlas = load_hydroatlas(country)
 
     logger.info("Deriving station-level parameters")
     station_params = derive_station_parameters(chem.copy(), atlas)
-    out1 = INTERIM / "derived_wq_params.parquet"
+    out1 = interim / "derived_wq_params.parquet"
     station_params.to_parquet(out1, index=False)
     logger.info(f"Saved {len(station_params):,} station records → {out1}")
 
     logger.info("Deriving annual time series")
     ts = derive_annual_timeseries(chem.copy())
-    out2 = INTERIM / "derived_wq_timeseries.parquet"
+    out2 = interim / "derived_wq_timeseries.parquet"
     ts.to_parquet(out2, index=False)
     logger.info(f"Saved {len(ts):,} station-year records → {out2}")
 

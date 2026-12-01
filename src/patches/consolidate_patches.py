@@ -11,8 +11,9 @@ Why HDF5 over zarr:
   Windows when Windows Defender holds a file lock during scanning.  HDF5/h5py
   handles writes internally and is reliable on all platforms.
 
-Output layout (one .h5 per sensor):
-    data/processed/patches_hdf5/{sensor}.h5
+Output layout (one .h5 per sensor, per country when --country is given):
+    data/processed/patches_hdf5/{sensor}_{country}.h5   e.g. era5_wq_se.h5
+    data/processed/patches_hdf5/{sensor}.h5             (all countries merged)
         /patch       (n_stations, n_days, H, W, n_bands)  float32  gzip-4
         /mask        (n_stations, n_days, H, W)            uint8    gzip-4
         /dates       (n_days,)                             bytes    ISO YYYY-MM-DD
@@ -48,27 +49,42 @@ logger = logging.getLogger(__name__)
 
 SENSORS = {
     "modis_wq": {
-        "shard_dirs": [("data/processed/modis_wq_patches", ["MOD", "MYD"])],
+        "shard_dirs": [
+            ("data/processed/modis_wq_patches/SE", ["MOD", "MYD"]),
+            ("data/processed/modis_wq_patches/FI", ["MOD", "MYD"]),
+        ],
         "start_date": date(2000, 1, 1),
         "end_date":   date(2025, 12, 31),
     },
     "landsat_wq": {
-        "shard_dirs": [("data/processed/landsat_wq_patches", ["L7", "L8", "L9"])],
+        "shard_dirs": [
+            ("data/processed/landsat_wq_patches/SE", ["L7", "L8", "L9"]),
+            ("data/processed/landsat_wq_patches/FI", ["L7", "L8", "L9"]),
+        ],
         "start_date": date(2000, 1, 1),
         "end_date":   date(2025, 12, 31),
     },
     "sentinel1_wq": {
-        "shard_dirs": [("data/processed/sentinel1_wq_patches", ["S1"])],
+        "shard_dirs": [
+            ("data/processed/sentinel1_wq_patches/SE", ["S1"]),
+            ("data/processed/sentinel1_wq_patches/FI", ["S1"]),
+        ],
         "start_date": date(2014, 4, 1),
         "end_date":   date(2025, 12, 31),
     },
     "sentinel2_wq": {
-        "shard_dirs": [("data/processed/sentinel2_wq_patches", ["S2"])],
+        "shard_dirs": [
+            ("data/processed/sentinel2_wq_patches/SE", ["S2"]),
+            ("data/processed/sentinel2_wq_patches/FI", ["S2"]),
+        ],
         "start_date": date(2015, 6, 23),
         "end_date":   date(2025, 12, 31),
     },
     "era5_wq": {
-        "shard_dirs": [("data/processed/era5_wq_patches", [""])],  # <YYYY>.npz — no suffix
+        "shard_dirs": [
+            ("data/processed/era5_wq_patches/SE", [""]),   # <YYYY>.npz — no suffix
+            ("data/processed/era5_wq_patches/FI", [""]),
+        ],
         "start_date": date(2000, 1, 1),
         "end_date":   date(2025, 12, 31),
     },
@@ -109,6 +125,7 @@ def consolidate_sensor(
     out_dir: Path,
     pilot_n: Optional[int] = None,
     country: Optional[str] = None,
+    dtype: str = "float32",
 ) -> None:
     h5py = _check_h5py()
     cfg  = SENSORS[sensor_name]
@@ -117,9 +134,20 @@ def consolidate_sensor(
     date_index = {d: i for i, d in enumerate(all_dates)}
     n_days     = len(all_dates)
 
-    # Collect station IDs
+    # Collect station IDs. When a country is given, keep only that country's
+    # shard dirs — SE and FI use independent station_id namespaces, so merging
+    # them into one archive would collide ids that mean different stations.
+    shard_dirs = cfg["shard_dirs"]
+    if country:
+        want = f"/{country.upper()}"
+        shard_dirs = [(d, sfx) for d, sfx in shard_dirs
+                      if d.upper().rstrip("/").endswith(want)]
+        if not shard_dirs:
+            logger.error(f"No shard dirs for country={country} in {sensor_name}")
+            return
+
     station_ids, shard_paths = set(), []
-    for raw_dir_str, suffixes in cfg["shard_dirs"]:
+    for raw_dir_str, suffixes in shard_dirs:
         shard_dir = Path(raw_dir_str)
         if not shard_dir.exists():
             logger.warning(f"Shard dir not found: {shard_dir}")
@@ -166,8 +194,11 @@ def consolidate_sensor(
         f"{n_days:,} days · {H}×{W} · {n_bands} bands"
     )
 
-    out_path = out_dir / f"{sensor_name}.h5"
-    tmp_path = out_dir / f"{sensor_name}_writing.h5"
+    # build_multimodal_dataset._hdf5_path() looks for era5_wq_{country}.h5
+    # first, then falls back to the un-suffixed name for older archives.
+    stem = f"{sensor_name}_{country.lower()}" if country else sensor_name
+    out_path = out_dir / f"{stem}.h5"
+    tmp_path = out_dir / f"{stem}_writing.h5"
 
     # Remove stale tmp file if present
     if tmp_path.exists():
@@ -180,15 +211,20 @@ def consolidate_sensor(
 
     with h5py.File(tmp_path, "w") as f:
 
-        # float16 halves storage vs float32; shuffle reorders bytes before gzip
-        # (large gains on float arrays with repeated/NaN regions); gzip-6 for
-        # a small extra ratio hit at acceptable write speed.
-        _PATCH_FILL = np.float16(np.nan)
+        # Storage dtype. float16 halves the file but its maximum is 65,504, and
+        # ERA5 ssrd (surface solar radiation) reaches 1.8e7 J m-2 — 280x beyond
+        # it. A float16 archive stores that channel as inf and destroys it
+        # irrecoverably, so float32 is the default. Pass --dtype float16 only
+        # when every channel is known to fit.
+        # shuffle reorders bytes before gzip (large gains on float arrays with
+        # repeated/NaN regions); gzip-6 trades a little ratio for write speed.
+        _np_dtype = np.float16 if dtype == "float16" else np.float32
+        _PATCH_FILL = _np_dtype(np.nan)
         patch_ds = f.create_dataset(
             "patch",
             shape=(n_stations, n_days, H, W, n_bands),
             chunks=(1, chunk_t, H, W, n_bands),
-            dtype=np.float16,
+            dtype=_np_dtype,
             fillvalue=_PATCH_FILL,
             compression="gzip",
             compression_opts=6,
@@ -218,9 +254,9 @@ def consolidate_sensor(
         f.attrs["n_stations"]    = n_stations
         f.attrs["n_days"]        = n_days
         f.attrs["n_bands"]       = n_bands
+        f.attrs["patch_dtype"]   = dtype
         f.attrs["start_date"]    = cfg["start_date"].isoformat()
         f.attrs["end_date"]      = cfg["end_date"].isoformat()
-        f.attrs["patch_dtype"]   = "float16"
 
         # Fill data station by station
         for s_idx, sid in enumerate(station_ids):
@@ -251,7 +287,7 @@ def consolidate_sensor(
                                 t_idx = date_index.get(d_str)
                                 if t_idx is None:
                                     continue
-                                patch_ds[s_idx, t_idx] = raw_patch[obs_i].astype(np.float16)
+                                patch_ds[s_idx, t_idx] = raw_patch[obs_i].astype(_np_dtype)
                                 mask_ds[s_idx, t_idx]  = raw_mask[obs_i]
 
                         except Exception as exc:
@@ -284,7 +320,15 @@ def main():
     p.add_argument("--out-dir", default="data/processed/patches_hdf5")
     p.add_argument("--pilot",   type=int, default=None,
                    help="Limit to first N stations (testing)")
-    p.add_argument("--country", default=None, help="SE / FI (informational only)")
+    p.add_argument("--dtype",   default="float32", choices=["float32", "float16"],
+                   help="Patch storage dtype. float16 halves the file but "
+                        "overflows on ERA5 ssrd (max 1.8e7 vs float16's 65,504), "
+                        "silently storing inf. Default float32.")
+    p.add_argument("--country", default=None,
+                   help="SE / FI — restricts shards to that country and writes "
+                        "{sensor}_{country}.h5. Omit to merge every country "
+                        "into one {sensor}.h5 (only safe if station ids are "
+                        "globally unique, which SE and FI ids are not).")
     args = p.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -295,7 +339,8 @@ def main():
         if sensor_name not in SENSORS:
             logger.error(f"Unknown sensor '{sensor_name}'.  Choose from: {list(SENSORS)}")
             continue
-        consolidate_sensor(sensor_name, out_dir, pilot_n=args.pilot, country=args.country)
+        consolidate_sensor(sensor_name, out_dir, pilot_n=args.pilot,
+                           country=args.country, dtype=args.dtype)
 
     logger.info("Done.")
 

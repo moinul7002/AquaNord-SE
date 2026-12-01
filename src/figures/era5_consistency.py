@@ -20,7 +20,7 @@ separately in the Tier 1 fidelity figure (fig_tier1_fidelity.png).
 Output: data/outputs/figures/fig2_era5_consistency.png  (300 dpi)
 
 Usage:
-    python -m src.evaluation.era5_consistency
+    python -m src.figures.era5_consistency
 """
 
 import logging
@@ -35,23 +35,36 @@ from scipy import stats
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-RAW = Path("data/raw")
-OUT = Path("data/outputs/figures")
+RAW       = Path("data/raw")
+PROCESSED = Path("data/processed")
+OUT       = Path("data/outputs/figures")
 
 # ── loaders ───────────────────────────────────────────────────────────────────
 
 def _load_era5(years=range(2000, 2026)) -> pd.DataFrame:
-    frames = []
-    for y in years:
-        p = RAW / "era5" / f"era5_sweden_{y}.parquet"
-        if p.exists():
-            frames.append(pd.read_parquet(p))
-    df = pd.concat(frames, ignore_index=True)
-    df["date"]       = pd.to_datetime(df["date"])
-    df["month"]      = df["date"].dt.month
-    df["year"]       = df["date"].dt.year
-    df["station_id"] = df["station_id"].astype(str)
+    """ERA5 daily values keyed by grid cell: cell_id, date, month, year, vars.
+
+    Reads the corrected cell-keyed extraction. The old station-keyed files
+    covered only one representative station per grid cell and cross-joined two
+    distant cells for station ids shared by SMHI HydroObs and SLU MVM.
+    Observations join these on cell_id (see _with_cell_id below).
+    """
+    from src.processing.era5_station_remap import load_cell_series
+
+    df = load_cell_series("SE", years=years)
+    if df.empty:
+        logger.warning("No cell-keyed ERA5 found — run src.processing.era5_station_remap")
+        return pd.DataFrame()
+    df["date"]  = pd.to_datetime(df["date"])
+    df["month"] = df["date"].dt.month
+    df["year"]  = df["date"].dt.year
     return df
+
+
+def _with_cell_id(df: pd.DataFrame) -> pd.DataFrame:
+    """Attach each station's ERA5 grid cell so it can join the cell-keyed ERA5."""
+    from src.processing.era5_station_remap import add_cell_id
+    return add_cell_id(df, "SE").dropna(subset=["cell_id"])
 
 
 def _load_metobs(years=range(2000, 2026)) -> pd.DataFrame:
@@ -131,33 +144,29 @@ def panel_era5_vs_metobs_temp(ax, era5: pd.DataFrame, metobs: pd.DataFrame):
     from scipy.spatial import cKDTree
 
     # Load SLU MVM station coordinates (ERA5 extraction points)
-    slu_csv = RAW / "slu_mvm" / "slu_mvm_measured_station_ids.csv"
-    slu = pd.read_csv(slu_csv).dropna(subset=["latitude", "longitude"])
-    slu["station_id"] = slu["station_id"].astype(str)
-    era5_ids = set(era5["station_id"].unique())
-    era5_stations = slu[slu["station_id"].isin(era5_ids)].drop_duplicates("station_id")
+    # Match each MetObs station to the nearest ERA5 grid cell centre. This used
+    # to look ERA5 station ids up in the SLU coordinate table, which resolved to
+    # the wrong location for any id shared by two networks.
+    from src.processing.era5_station_remap import cell_coordinates
+    era5_cells = cell_coordinates("SE")
+    era5_cells = era5_cells[era5_cells["cell_id"].isin(set(era5["cell_id"].unique()))]
 
-    # Unique MetObs stations with coordinates
     metobs_coords = (metobs.dropna(subset=["latitude", "longitude"])
                            .groupby("station_id")[["latitude", "longitude"]]
                            .first().reset_index())
-
-    # KD-tree: match each MetObs station to nearest ERA5 grid cell (≤ 25 km)
-    tree = cKDTree(era5_stations[["latitude", "longitude"]].values)
+    tree = cKDTree(era5_cells[["latitude", "longitude"]].values)
     dists, idxs = tree.query(metobs_coords[["latitude", "longitude"]].values, k=1)
-    valid = dists < 0.25   # ~25 km in degrees
+    valid = dists < 0.25
     mapping = pd.DataFrame({
-        "station_id":     metobs_coords["station_id"].values[valid],
-        "era5_station_id": era5_stations["station_id"].values[idxs[valid]],
+        "station_id": metobs_coords["station_id"].values[valid],
+        "cell_id":    era5_cells["cell_id"].values[idxs[valid]],
     })
 
-    # Map MetObs rows to their nearest ERA5 station, then monthly aggregate
     m = (metobs.merge(mapping, on="station_id")
-               .groupby(["era5_station_id", "year", "month"])["air_temp_c"]
-               .mean().reset_index()
-               .rename(columns={"era5_station_id": "station_id"}))
-    e = era5.groupby(["station_id", "year", "month"])["t2m_mean_c"].mean().reset_index()
-    merged = e.merge(m, on=["station_id", "year", "month"])
+               .groupby(["cell_id", "year", "month"])["air_temp_c"]
+               .mean().reset_index())
+    e = era5.groupby(["cell_id", "year", "month"])["t2m_mean_c"].mean().reset_index()
+    merged = e.merge(m, on=["cell_id", "year", "month"])
     logger.info(f"  Panel A: {len(mapping)} MetObs→ERA5 pairs, {len(merged):,} monthly matchups")
 
     # Subsample for readability
@@ -208,13 +217,14 @@ def panel_colour_seasonal(ax, era5: pd.DataFrame, wq: pd.DataFrame):
 
 def panel_water_vs_air_temp(ax, era5: pd.DataFrame, wq: pd.DataFrame):
     """Panel C: ERA5 t2m vs in-situ water temperature (seasonal lag structure)."""
-    e_monthly = era5.groupby(["station_id", "year", "month"])["t2m_mean_c"].mean().reset_index()
+    e_monthly = era5.groupby(["cell_id", "year", "month"])["t2m_mean_c"].mean().reset_index()
+    wq = _with_cell_id(wq)
     w_monthly = (
         wq.dropna(subset=["water_temp_c"])
-        .groupby(["station_id", "year", "month"])["water_temp_c"].mean()
+        .groupby(["cell_id", "year", "month"])["water_temp_c"].mean()
         .reset_index()
     )
-    merged = e_monthly.merge(w_monthly, on=["station_id", "year", "month"])
+    merged = e_monthly.merge(w_monthly, on=["cell_id", "year", "month"])
 
     if len(merged) > 30_000:
         merged = merged.sample(30_000, random_state=42)
@@ -263,9 +273,10 @@ def panel_era5_tp_vs_tp(ax, era5: pd.DataFrame, wq: pd.DataFrame):
     tp_data = pd.concat(tp_frames, ignore_index=True)
     tp_data["station_id"] = tp_data["station_id"].astype(str)
 
-    era5_ann = era5.groupby(["station_id", "year"])["tp_mm"].mean().reset_index()
-    tp_ann   = tp_data.groupby(["station_id", "year"])["tp_ug_l"].median().reset_index()
-    merged   = era5_ann.merge(tp_ann, on=["station_id", "year"]).dropna()
+    era5_ann = era5.groupby(["cell_id", "year"])["tp_mm"].mean().reset_index()
+    tp_data  = _with_cell_id(tp_data)
+    tp_ann   = tp_data.groupby(["cell_id", "year"])["tp_ug_l"].median().reset_index()
+    merged   = era5_ann.merge(tp_ann, on=["cell_id", "year"]).dropna()
     merged   = merged[(merged["tp_ug_l"] > 0) & (merged["tp_mm"] > 0)]
 
     if len(merged) < 50:

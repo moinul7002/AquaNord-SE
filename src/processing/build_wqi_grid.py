@@ -2,15 +2,17 @@
 """
 SHARED-STEP-3 — Multi-parameter gridded water quality NetCDF via IDW and RF.
 
-Interpolates 9 WQ parameters from SLU MVM station observations onto a 5 km
-SWEREF99 TM regular grid using two methods:
+Interpolates 9 WQ parameters from in-situ station observations onto a 5 km
+national grid using two methods:
   IDW : Inverse-distance weighting (power=2, r=50 km) — reference baseline,
         fully reproducible, requires no covariates.
   RF  : Random Forest spatial regression using 13 HydroATLAS catchment covariates
-        (land use, climate, hydrology) + SWEREF99 easting/northing as predictors.
+        (land use, climate, hydrology) + projected easting/northing as predictors.
         Produces primary gridded product with spatial leave-group-out LOOCV RMSE.
+        LOOCV RMSE is saved to data/outputs/wqi_grid_cv_metrics.csv.
 
 Use --method [idw|rf|both] (default: both).
+Supports --country SE (SWEREF99 TM / EPSG:3006) and --country FI (ETRS89/TM35FIN / EPSG:3067).
 
 Parameters gridded:
   tsi          — Carlson Trophic State Index (composite)
@@ -23,21 +25,20 @@ Parameters gridded:
   ph           — pH
   do_pct_sat   — Dissolved oxygen saturation (%)
 
-For RF grid prediction, HydroATLAS covariates at each grid cell are approximated
-by nearest-station assignment (acceptable given large-scale spatial autocorrelation
-of catchment attributes; noted as v1 limitation).
-
-Input : data/interim/SE/derived_wq_timeseries.parquet
-Output: data/outputs/nordic_water_quality_v1.nc
+Input : data/interim/{COUNTRY}/derived_wq_timeseries.parquet
+Output: data/outputs/{wqi_output}          (NetCDF)
+        data/outputs/wqi_grid_cv_metrics_{COUNTRY}.csv  (RF LOOCV per parameter/year)
 
 Usage:
     python -m src.processing.build_wqi_grid
+    python -m src.processing.build_wqi_grid --country FI
     python -m src.processing.build_wqi_grid --method rf
     python -m src.processing.build_wqi_grid --resolution-km 5 --radius-km 50
 """
 
 import argparse
 import logging
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -46,17 +47,13 @@ import xarray as xr
 from pyproj import Transformer
 from scipy.spatial import cKDTree
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from common.config import COUNTRY_CONFIG
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
-INTERIM   = Path("data/interim/SE")
-OUT_DIR   = Path("data/outputs")
-ATLAS_PATH = Path("data/raw/hydroatlas/hydroatlas_station_covariates_SE.parquet")
-
-SWEDEN_BBOX_3006 = {
-    "x_min": 260_000, "x_max": 920_000,
-    "y_min": 6_130_000, "y_max": 7_680_000,
-}
+OUT_DIR = Path("data/outputs")
 
 # Parameter registry — (ts_column, long_name, units, valid_range, min_stations)
 PARAMETERS = [
@@ -81,15 +78,14 @@ HYDROATLAS_FEATURES = [
 
 # ── Grid helpers ──────────────────────────────────────────────────────────────
 
-def _to_sweref99(lon: np.ndarray, lat: np.ndarray):
-    t = Transformer.from_crs("EPSG:4326", "EPSG:3006", always_xy=True)
+def _to_projected(lon: np.ndarray, lat: np.ndarray, crs: str):
+    t = Transformer.from_crs("EPSG:4326", crs, always_xy=True)
     return t.transform(lon, lat)
 
 
-def _make_grid(res_m: float):
-    bb = SWEDEN_BBOX_3006
-    xs = np.arange(bb["x_min"], bb["x_max"] + res_m, res_m)
-    ys = np.arange(bb["y_min"], bb["y_max"] + res_m, res_m)
+def _make_grid(res_m: float, bbox: dict):
+    xs = np.arange(bbox["x_min"], bbox["x_max"] + res_m, res_m)
+    ys = np.arange(bbox["y_min"], bbox["y_max"] + res_m, res_m)
     grid_x, grid_y = np.meshgrid(xs, ys)
     return xs, ys, grid_x, grid_y
 
@@ -107,33 +103,38 @@ def _idw(tree: cKDTree, values: np.ndarray,
     w_sum = weights.sum(axis=1, keepdims=True)
     result = np.full(len(grid_xy), np.nan)
     valid = w_sum.ravel() > 0
-    w_norm = np.where(w_sum > 0, weights / w_sum, 0.0)
+    # np.where would evaluate weights / w_sum everywhere, including the many
+    # grid cells with no station inside the radius (0/0), flooding stderr with
+    # RuntimeWarnings for values it then discards. Divide only where it counts.
+    w_norm = np.divide(weights, w_sum, out=np.zeros_like(weights), where=w_sum > 0)
     result[valid] = (w_norm[valid] * values[idxs[valid]]).sum(axis=1)
     return result
 
 
 # ── RF regression ─────────────────────────────────────────────────────────────
 
-def _load_atlas() -> pd.DataFrame:
-    if not ATLAS_PATH.exists():
-        logger.warning("HydroATLAS not found — RF method unavailable, falling back to IDW")
+def _load_atlas(country: str) -> pd.DataFrame:
+    atlas_path = Path(f"data/raw/hydroatlas/hydroatlas_station_covariates_{country}.parquet")
+    if not atlas_path.exists():
+        logger.warning(f"HydroATLAS not found for {country} — RF method unavailable, falling back to IDW")
         return pd.DataFrame()
-    df = pd.read_parquet(ATLAS_PATH)
+    df = pd.read_parquet(atlas_path)
     df["station_id"] = df["station_id"].astype(str)
     return df
 
 
 def _build_feature_matrix(param_df: pd.DataFrame,
                            ha_df: pd.DataFrame,
-                           use_cols: list) -> tuple:
+                           use_cols: list,
+                           crs: str) -> tuple:
     """
     Build (X, y, station_x, station_y) for RF training.
     param_df must have: station_id, value, latitude, longitude.
     ha_df must have: station_id + columns in use_cols.
-    Returns (X, y, sx, sy) or None if too few stations.
+    Returns (X, y, sx, sy).
     """
     merged = param_df.merge(ha_df[["station_id"] + use_cols], on="station_id", how="left")
-    sx, sy = _to_sweref99(merged["longitude"].values, merged["latitude"].values)
+    sx, sy = _to_projected(merged["longitude"].values, merged["latitude"].values, crs)
 
     feat_cols = []
     for c in use_cols:
@@ -150,6 +151,7 @@ def _rf_predict_grid(param_df: pd.DataFrame,
                      ha_df: pd.DataFrame,
                      grid_pts: np.ndarray,
                      use_cols: list,
+                     crs: str,
                      n_folds: int = 5) -> tuple:
     """
     Fit RF on station WQ observations, predict to grid.
@@ -159,7 +161,7 @@ def _rf_predict_grid(param_df: pd.DataFrame,
     from sklearn.ensemble import RandomForestRegressor
     from sklearn.model_selection import GroupKFold
 
-    result = _build_feature_matrix(param_df, ha_df, use_cols)
+    result = _build_feature_matrix(param_df, ha_df, use_cols, crs)
     X, y, sx, sy = result
 
     # Spatial cross-validation groups: 1° lat bins
@@ -205,26 +207,35 @@ def _rf_predict_grid(param_df: pd.DataFrame,
 
 # ── Core ──────────────────────────────────────────────────────────────────────
 
-def run(res_km: float = 5.0, radius_km: float = 50.0, method: str = "both") -> None:
+def run(res_km: float = 5.0, radius_km: float = 50.0, method: str = "both",
+        country: str = "SE") -> None:
+    if country not in COUNTRY_CONFIG:
+        raise ValueError(f"Unknown country '{country}'. Choose from: {list(COUNTRY_CONFIG)}")
+
+    cfg      = COUNTRY_CONFIG[country]
+    crs      = cfg["crs"]
+    crs_name = cfg["crs_name"]
+    bbox     = cfg["bbox_m"]
+
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
     do_idw = method in ("idw", "both")
     do_rf  = method in ("rf",  "both")
 
-    ts_path = INTERIM / "derived_wq_timeseries.parquet"
+    interim = Path(f"data/interim/{country}")
+    ts_path = interim / "derived_wq_timeseries.parquet"
     if not ts_path.exists():
         logger.error(f"Not found: {ts_path} — run derived_parameters.py first")
         return
 
-    # Load station coordinates
-    coords_path = Path("data/raw/slu_mvm/slu_mvm_measured_station_ids.csv")
+    coords_path = Path("data/raw") / cfg["source_wq"] / cfg["station_file"]
     if not coords_path.exists():
         logger.error(f"Station coords not found: {coords_path}")
         return
     coords = pd.read_csv(coords_path, usecols=["station_id", "latitude", "longitude"])
     coords["station_id"] = coords["station_id"].astype(str)
 
-    logger.info("Loading annual WQ timeseries")
+    logger.info(f"Loading annual WQ timeseries for {country}")
     ts = pd.read_parquet(ts_path)
     ts["station_id"] = ts["station_id"].astype(str)
     ts = ts.merge(coords, on="station_id", how="left")
@@ -232,34 +243,31 @@ def run(res_km: float = 5.0, radius_km: float = 50.0, method: str = "both") -> N
     years = sorted(ts["year"].dropna().unique().astype(int))
     logger.info(f"  {len(ts):,} station-years, {len(years)} years: {years[0]}–{years[-1]}")
 
-    # Load HydroATLAS for RF
     ha_df = pd.DataFrame()
     if do_rf:
-        ha_df = _load_atlas()
+        ha_df = _load_atlas(country)
         if ha_df.empty:
             logger.warning("RF method disabled — HydroATLAS not found")
             do_rf = False
         else:
-            # Keep only columns that exist
             available = [c for c in HYDROATLAS_FEATURES if c in ha_df.columns]
             logger.info(f"  HydroATLAS: {len(ha_df):,} stations, {len(available)}/{len(HYDROATLAS_FEATURES)} features available")
-            HYDROATLAS_FEATURES[:] = available  # mutate in-place so helpers see updated list
+            HYDROATLAS_FEATURES[:] = available
 
     res_m    = res_km * 1000.0
     radius_m = radius_km * 1000.0
 
-    logger.info(f"Building {res_km:.0f} km SWEREF99 grid (IDW radius {radius_km:.0f} km)")
-    xs, ys, grid_x, grid_y = _make_grid(res_m)
+    logger.info(f"Building {res_km:.0f} km {crs_name} grid (IDW radius {radius_km:.0f} km)")
+    xs, ys, grid_x, grid_y = _make_grid(res_m, bbox)
     nx, ny = len(xs), len(ys)
     grid_pts = np.column_stack([grid_x.ravel(), grid_y.ravel()])
     logger.info(f"  Grid size: {ny} × {nx} = {ny*nx:,} cells")
 
-    # Storage per method
-    param_layers_idw    = {col: [] for col, *_ in PARAMETERS}
-    param_layers_rf     = {col: [] for col, *_ in PARAMETERS}
-    n_station_layers    = {col: [] for col, *_ in PARAMETERS}
-    loocv_rmse          = {col: {} for col, *_ in PARAMETERS}
-    valid_years         = []
+    param_layers_idw = {col: [] for col, *_ in PARAMETERS}
+    param_layers_rf  = {col: [] for col, *_ in PARAMETERS}
+    n_station_layers = {col: [] for col, *_ in PARAMETERS}
+    loocv_rmse       = {col: {} for col, *_ in PARAMETERS}
+    valid_years      = []
 
     for yr in years:
         grp_yr = ts[ts["year"] == yr]
@@ -286,24 +294,22 @@ def run(res_km: float = 5.0, radius_km: float = 50.0, method: str = "both") -> N
                 n_station_layers[col].append(zero_cnt)
                 continue
 
-            s_x, s_y = _to_sweref99(valid["longitude"].values, valid["latitude"].values)
+            s_x, s_y = _to_projected(valid["longitude"].values, valid["latitude"].values, crs)
             s_pts = np.column_stack([s_x, s_y])
             tree  = cKDTree(s_pts)
 
-            # IDW
             if do_idw:
                 grid_vals = _idw(tree, valid[col].values.astype(float),
                                  grid_pts, radius=radius_m).reshape(ny, nx)
                 param_layers_idw[col].append(grid_vals.astype(np.float32))
 
-            # RF
             if do_rf and not ha_df.empty:
                 try:
                     param_df = valid[["station_id", col, "latitude", "longitude"]].rename(
                         columns={col: "value"}
                     )
                     rf_vals, cv_rmse = _rf_predict_grid(
-                        param_df, ha_df, grid_pts, HYDROATLAS_FEATURES
+                        param_df, ha_df, grid_pts, HYDROATLAS_FEATURES, crs
                     )
                     param_layers_rf[col].append(rf_vals.reshape(ny, nx))
                     loocv_rmse[col][yr] = cv_rmse
@@ -313,7 +319,6 @@ def run(res_km: float = 5.0, radius_km: float = 50.0, method: str = "both") -> N
             elif do_rf:
                 param_layers_rf[col].append(nan_layer)
 
-            # Station count grid
             cnt_dists, _ = tree.query(grid_pts, k=min(20, len(s_pts)), workers=-1)
             cnt_grid = (cnt_dists <= radius_m).sum(axis=1).reshape(ny, nx).astype(np.int16)
             n_station_layers[col].append(cnt_grid)
@@ -332,17 +337,29 @@ def run(res_km: float = 5.0, radius_km: float = 50.0, method: str = "both") -> N
         logger.error("No valid years produced")
         return
 
-    # ── Build xarray Dataset ──
+    # ── Save CV RMSE to CSV ───────────────────────────────────────────────────
+    if do_rf:
+        cv_rows = []
+        for col, *_ in PARAMETERS:
+            for yr, rmse in loocv_rmse[col].items():
+                cv_rows.append({"parameter": col, "year": yr, "loocv_rmse": rmse})
+        if cv_rows:
+            cv_df = pd.DataFrame(cv_rows).sort_values(["parameter", "year"])
+            cv_path = OUT_DIR / f"wqi_grid_cv_metrics_{country}.csv"
+            cv_df.to_csv(cv_path, index=False)
+            logger.info(f"  CV RMSE saved → {cv_path}  ({len(cv_df)} rows)")
+
+    # ── Build xarray Dataset ──────────────────────────────────────────────────
     year_arr = np.array(valid_years, dtype=np.int32)
     dims_3d  = ["year", "y", "x"]
 
     xr_coords = {
         "year":     (["year"], year_arr),
         "easting":  (["y", "x"], grid_x.astype(np.float32),
-                     {"units": "m", "long_name": "SWEREF99 TM easting",
+                     {"units": "m", "long_name": f"{crs_name} easting",
                       "standard_name": "projection_x_coordinate"}),
         "northing": (["y", "x"], grid_y.astype(np.float32),
-                     {"units": "m", "long_name": "SWEREF99 TM northing",
+                     {"units": "m", "long_name": f"{crs_name} northing",
                       "standard_name": "projection_y_coordinate"}),
         "x": (["x"], xs.astype(np.float32), {"units": "m"}),
         "y": (["y"], ys.astype(np.float32), {"units": "m"}),
@@ -375,7 +392,6 @@ def run(res_km: float = 5.0, radius_km: float = 50.0, method: str = "both") -> N
 
         if do_rf:
             arr_rf = np.stack(param_layers_rf[col], axis=0)
-            # Per-parameter mean LOOCV RMSE across years
             cv_vals = [v for v in loocv_rmse[col].values() if not np.isnan(v)]
             mean_cv = float(np.mean(cv_vals)) if cv_vals else np.nan
             data_vars[f"{col}_rf"] = xr.Variable(
@@ -391,26 +407,29 @@ def run(res_km: float = 5.0, radius_km: float = 50.0, method: str = "both") -> N
             if "rf" not in methods_used:
                 methods_used.append("rf")
 
+    country_names = {"SE": "Sweden", "FI": "Finland"}
+    country_name = country_names.get(country, country)
+
     global_attrs = {
-        "title":                "Sweden Gridded Water Quality — Multi-parameter",
-        "institution":          "HydroImaging 2026 dataset",
-        "source":               "SLU MVM chemistry (2000-2025)",
-        "history":              "Produced by src/processing/build_wqi_grid.py",
-        "Conventions":          "CF-1.8",
-        "crs":                  "EPSG:3006 (SWEREF99 TM)",
-        "methods":              ", ".join(methods_used),
-        "idw_method":           f"power=2 radius={radius_km:.0f}km grid={res_km:.0f}km",
-        "rf_method":            "RandomForestRegressor(n_estimators=100) + HydroATLAS covariates",
-        "rf_covariates":        ", ".join(HYDROATLAS_FEATURES),
-        "rf_cv_strategy":       "GroupKFold(5) on 1° latitude bins",
-        "grid_resolution_m":    res_m,
-        "parameters":           ", ".join(col for col, *_ in PARAMETERS),
-        "seasonal_note":        "Annual layers only in v1; monthly/seasonal layers planned for v2",
+        "title":             f"{country_name} Gridded Water Quality — Multi-parameter",
+        "institution":       "HydroImaging 2026 dataset",
+        "source":            f"{cfg['source_wq'].upper()} chemistry (2000-2025)",
+        "history":           "Produced by src/processing/build_wqi_grid.py",
+        "Conventions":       "CF-1.8",
+        "crs":               f"{crs} ({crs_name})",
+        "methods":           ", ".join(methods_used),
+        "idw_method":        f"power=2 radius={radius_km:.0f}km grid={res_km:.0f}km",
+        "rf_method":         "RandomForestRegressor(n_estimators=100) + HydroATLAS covariates",
+        "rf_covariates":     ", ".join(HYDROATLAS_FEATURES),
+        "rf_cv_strategy":    "GroupKFold(5) on 1° latitude bins",
+        "grid_resolution_m": res_m,
+        "parameters":        ", ".join(col for col, *_ in PARAMETERS),
+        "seasonal_note":     "Annual layers only in v1; monthly/seasonal layers planned for v2",
     }
 
     ds_out = xr.Dataset(data_vars, coords=xr_coords, attrs=global_attrs)
 
-    out_path = OUT_DIR / "nordic_water_quality_v1.nc"
+    out_path = OUT_DIR / cfg["wqi_output"]
     ds_out.to_netcdf(str(out_path), format="NETCDF4", engine="netcdf4")
     size_mb = out_path.stat().st_size / 1e6
     logger.info(f"Saved → {out_path}  ({size_mb:.1f} MB)")
@@ -426,9 +445,12 @@ def main():
     parser.add_argument("--method",        type=str,   default="both",
                         choices=["idw", "rf", "both"],
                         help="Interpolation method: idw, rf, or both (default: both)")
-    parser.add_argument("--country",       type=str,   default="SE")
+    parser.add_argument("--country",       type=str,   default="SE",
+                        choices=list(COUNTRY_CONFIG),
+                        help="Country code (default: SE)")
     args = parser.parse_args()
-    run(res_km=args.resolution_km, radius_km=args.radius_km, method=args.method)
+    run(res_km=args.resolution_km, radius_km=args.radius_km,
+        method=args.method, country=args.country)
 
 
 if __name__ == "__main__":

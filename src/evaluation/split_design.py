@@ -91,14 +91,22 @@ def _compute_folds(stations_gdf: gpd.GeoDataFrame,
     # River stations — spatial join to drainage basins
     river_mask = stations_gdf["hydro_source"] == "river"
     rivers_sub = stations_gdf.loc[river_mask, ["station_id", "geometry"]].copy()
-    basin_id_col = next(c for c in basins.columns if c != "geometry")
+    # The SMHI basin file carries no identifier column — only versionID and
+    # beginLifespanVersion, both constant across all 111 polygons. Taking the
+    # first non-geometry column collapsed every basin into one group, putting
+    # ~78% of stations in fold 1. Key on the polygon's row position instead,
+    # which is what build_multimodal_dataset uses for the real fold keys.
+    basins = basins.reset_index(drop=True)
+    basins = basins.assign(basin_idx=range(len(basins)))
     try:
         joined = gpd.sjoin(
-            rivers_sub, basins[[basin_id_col, "geometry"]],
+            rivers_sub, basins[["basin_idx", "geometry"]],
             how="left", predicate="within"
         )
-        basin_keys = joined[basin_id_col].fillna("__unmatched__").astype(str)
-        basin_keys.index = rivers_sub.index
+        # A point on a shared boundary can match two polygons — keep the first.
+        joined = joined[~joined.index.duplicated(keep="first")]
+        basin_keys = joined["basin_idx"].reindex(rivers_sub.index)
+        basin_keys = basin_keys.fillna(-1).astype(int).astype(str)
     except Exception:
         basin_keys = pd.cut(
             rivers_sub.geometry.x, bins=n_splits,
@@ -194,14 +202,27 @@ def panel_fold_map(ax, stations_gdf: gpd.GeoDataFrame,
 # ── Panel B: latitudinal 61°N split ──────────────────────────────────────────
 
 _LAT_SPLIT = 61.0
-_N_SOUTH   = 729_118
-_N_NORTH   = 154_207
 _COL_SOUTH = "#e67e22"
 _COL_NORTH = "#2980b9"
+
+# Sample counts are read from the published split index rather than hardcoded —
+# they moved every time the feature tables were rebuilt and the figure did not.
+_SPLIT_INDEX = Path("data/processed/nordic_multimodal_dataset/SE/split_index.parquet")
+
+
+def _split_counts() -> tuple:
+    """(n_south, n_north) as display strings from split_index.parquet."""
+    if not _SPLIT_INDEX.exists():
+        logger.warning(f"{_SPLIT_INDEX} not found — panel B counts shown as n/a")
+        return "n/a", "n/a"
+    lat = pd.read_parquet(_SPLIT_INDEX, columns=["lat_split"])["lat_split"]
+    counts = lat.value_counts()
+    return f'{int(counts.get("south", 0)):,}', f'{int(counts.get("north", 0)):,}'
 
 
 def panel_latitudinal_split(ax, stations_gdf: gpd.GeoDataFrame,
                              basins: gpd.GeoDataFrame):
+    n_south, n_north = _split_counts()
     """Panel B: stations coloured by latitudinal split at 61°N.
 
     Background identical to Panel A (#f0f0f0 / #aaaaaa).
@@ -218,8 +239,8 @@ def panel_latitudinal_split(ax, stations_gdf: gpd.GeoDataFrame,
     # Station colours by zone
     south_mask = stations_gdf.geometry.y < y_split
     for mask, color, label in [
-        (south_mask,  _COL_SOUTH, f"South (<61°N)  n={_N_SOUTH:,}"),
-        (~south_mask, _COL_NORTH, f"North (≥61°N)  n={_N_NORTH:,}"),
+        (south_mask,  _COL_SOUTH, f"South (<61°N)  n={n_south}"),
+        (~south_mask, _COL_NORTH, f"North (≥61°N)  n={n_north}"),
     ]:
         # Rivers
         rivers = stations_gdf[mask & (stations_gdf["hydro_source"] == "river")]
@@ -253,12 +274,12 @@ def panel_latitudinal_split(ax, stations_gdf: gpd.GeoDataFrame,
     # n-count annotations inside each zone
     ax.text(xmax - (xmax - xmin) * 0.03,
             ymin + (y_split - ymin) * 0.85,
-            f"South (<61°N)\nn = {_N_SOUTH:,}",
+            f"South (<61°N)\nn = {n_south}",
             ha="right", va="center", fontsize=9, color=_COL_SOUTH,
             fontweight="bold", zorder=5)
     ax.text(xmax - (xmax - xmin) * 0.03,
             y_split + (ymax - y_split) * 0.35,
-            f"North (≥61°N)\nn = {_N_NORTH:,}",
+            f"North (≥61°N)\nn = {n_north}",
             ha="right", va="center", fontsize=9, color=_COL_NORTH,
             fontweight="bold", zorder=5)
 

@@ -2,11 +2,12 @@
 """
 AquaNord-SE — Reproducibility Runner
 =====================================
-Reproduces all benchmark results, figures, and tables reported in:
+Runs the benchmark models, figures and tables for:
 
-    "AquaNord-SE: A Multi-Source Water Quality Benchmark
-    for Swedish Inland Waters (2000–2025)". CIKM 2026.
-    [Authors anonymised for peer review.]
+    "AquaNord-SE: A Large-Scale Longitudinal Multimodal Benchmark
+    for Swedish Inland Water Quality". CIKM 2026.
+
+Numbers will differ from the paper; see "Status of published results" in README.md.
 
 Usage
 -----
@@ -81,10 +82,10 @@ STEP_COMMANDS = {
         sys.executable, "-c",
         ";".join([
             "from src.evaluation.validation_tables import main as t1; t1()",
-            "from src.tables.gen_tabular_best import main as t2; t2()",
-            "from src.tables.gen_patch_table import main as t3; t3()",
-            "from src.tables.gen_rq2_rq3_tables import main as t4; t4()",
-            "from src.tables.gen_tabular_latex import main as t5; t5()",
+            "import src.tables.gen_tabular_best",
+            "import src.tables.gen_patch_table",
+            "import src.tables.gen_rq2_rq3_tables",
+            "import src.tables.gen_tabular_latex",
         ]),
     ],
 }
@@ -125,12 +126,12 @@ REQUIRED_DATA = [
     # Derived WQ parameters
     "data/interim/SE/derived_wq_params.parquet",
     "data/interim/SE/derived_wq_timeseries.parquet",
-    # MESAN reanalysis (zarr)
-    "data/raw/mesan/zarr/mesan_2000.zarr",
+    # Catchment attributes (regenerate with src.extraction.fetch_lakeatlas)
+    "data/raw/hydroatlas/hydroatlas_station_covariates_SE.parquet",
     # Multimodal benchmark
-    "data/processed/nordic_multimodal_dataset/metadata.parquet",
-    "data/processed/nordic_multimodal_dataset/split_index.parquet",
-    "data/processed/nordic_multimodal_dataset/patches.zarr",
+    "data/processed/nordic_multimodal_dataset/SE/metadata.parquet",
+    "data/processed/nordic_multimodal_dataset/SE/split_index.parquet",
+    "data/processed/nordic_multimodal_dataset/SE/patches.zarr",
     # Gridded WQI product
     "data/outputs/nordic_water_quality_v1.nc",
 ]
@@ -140,8 +141,7 @@ def check_data() -> bool:
     log.info("Checking required dataset files …")
     missing = [p for p in REQUIRED_DATA if not Path(p).exists()]
     if missing:
-        log.error("Missing dataset files — download from:")
-        log.error("  https://ida.fairdata.fi/s/NOT-FOR-PUBLICATION-M3ZYWPq5Te8t")
+        log.error("Missing dataset files — see \"Download the dataset\" in README.md")
         for p in missing:
             log.error("  ✗  %s", p)
         return False

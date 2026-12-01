@@ -17,7 +17,7 @@ Output:
     data/outputs/tables/table7_wqi_grid_summary.csv
 
 Usage:
-    python -m src.evaluation.wqi_grid_analysis
+    python -m src.figures.wqi_grid_analysis
 """
 
 import logging

@@ -25,8 +25,8 @@ Outputs:
   data/outputs/patch_baseline_results.tex   — LaTeX table
 
 Usage:
-    python -m src.evaluation.patch_baseline
-    python -m src.evaluation.patch_baseline --models cnn fusion
+    python -m src.models.patch_baseline
+    python -m src.models.patch_baseline --models cnn fusion
 """
 
 import argparse
@@ -47,10 +47,29 @@ os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
 
-MULTIMODAL_DIR = Path("data/processed/nordic_multimodal_dataset")
+MULTIMODAL_DIR = Path("data/processed/nordic_multimodal_dataset/SE")
 INTERIM        = Path("data/interim/SE")
 ATLAS_PATH     = Path("data/raw/hydroatlas/hydroatlas_station_covariates_SE.parquet")
 SPLIT_PATH     = MULTIMODAL_DIR / "split_index.parquet"
+
+# ── country selection ─────────────────────────────────────────────────────────
+# The multimodal dataset moved to a per-country subdirectory when FI was added
+# (nordic_multimodal_dataset/SE/...). These constants pointed at the old root,
+# which no longer exists, so every load silently missed. _set_country() rebinds
+# them so the existing references keep working for either country.
+
+COUNTRY = "SE"
+
+
+def _set_country(country: str) -> None:
+    global COUNTRY, MULTIMODAL_DIR, INTERIM, ATLAS_PATH, SPLIT_PATH
+    COUNTRY = country.upper()
+    MULTIMODAL_DIR = Path(f"data/processed/nordic_multimodal_dataset/{COUNTRY}")
+    INTERIM = Path(f"data/interim/{COUNTRY}")
+    ATLAS_PATH = Path(
+        f"data/raw/hydroatlas/hydroatlas_station_covariates_{COUNTRY}.parquet")
+    SPLIT_PATH = MULTIMODAL_DIR / "split_index.parquet"
+
 OUT_DIR        = Path("data/outputs")
 
 TARGETS = ["chla_ug_l", "tp_ug_l", "secchi_m"]
@@ -869,10 +888,14 @@ def run(requested_models: list = None) -> None:
 
 def main():
     parser = argparse.ArgumentParser(description="Spatial patch baselines for NordWQ-26")
+    parser.add_argument("--country", default="SE", choices=["SE", "FI"],
+                        help="Which country's multimodal dataset to evaluate.")
     parser.add_argument("--models", nargs="+",
                         default=["patch_xgb", "cnn", "fusion", "vit"],
                         choices=["patch_xgb", "cnn", "fusion", "vit"])
     args = parser.parse_args()
+    _set_country(args.country)
+    logger.info(f"Country: {COUNTRY}  ({MULTIMODAL_DIR})")
     run(args.models)
 
 

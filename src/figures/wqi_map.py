@@ -14,7 +14,7 @@ WCI uses Secchi depth and water colour (mg Pt/L, a CDOM/humic proxy):
 Output: data/outputs/figures/fig3_wqi_map.png  (300 dpi)
 
 Usage:
-    python -m src.evaluation.wqi_map
+    python -m src.figures.wqi_map
 """
 
 import logging
@@ -31,8 +31,9 @@ from scipy.interpolate import griddata
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-RAW = Path("data/raw")
-OUT = Path("data/outputs/figures")
+RAW       = Path("data/raw")
+PROCESSED = Path("data/processed")
+OUT       = Path("data/outputs/figures")
 
 
 # ── data loading ──────────────────────────────────────────────────────────────
@@ -83,14 +84,25 @@ def load_hydroatlas() -> pd.DataFrame:
 
 
 def load_era5_precip() -> pd.Series:
-    """Long-term mean annual precipitation per station from ERA5."""
-    files = sorted((RAW / "era5").glob("era5_sweden_*.parquet"))
-    if not files:
-        logger.warning("ERA5 Parquets not found — ERA5 re-extraction may still be running")
+    """Long-term mean daily precipitation per station from ERA5.
+
+    Averaged per grid cell and then mapped onto every station in that cell.
+    The old station-keyed files held only one representative station per cell,
+    so two thirds of stations silently got no value at all.
+    """
+    from src.processing.era5_station_remap import load_cell_series, station_cell_map
+
+    cells = load_cell_series("SE", ["tp_mm"])
+    if cells.empty:
+        logger.warning("No cell-keyed ERA5 found — run src.processing.era5_station_remap")
         return pd.Series(dtype=float, name="mean_tp_mm")
-    frames = [pd.read_parquet(f, columns=["station_id", "tp_mm"]) for f in files]
-    combined = pd.concat(frames, ignore_index=True)
-    return combined.groupby("station_id")["tp_mm"].mean().rename("mean_tp_mm")
+
+    per_cell = cells.groupby("cell_id")["tp_mm"].mean()
+    station_cells = station_cell_map("SE")
+    return (station_cells.map(per_cell)
+            .dropna()
+            .rename("mean_tp_mm")
+            .rename_axis("station_id"))
 
 
 def load_drainage_basins() -> gpd.GeoDataFrame:

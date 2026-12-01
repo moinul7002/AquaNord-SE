@@ -37,7 +37,7 @@ RUN pip install --no-cache-dir --upgrade pip \
 COPY src/           ./src/
 COPY run_reproducibility.py .
 COPY LICENSE        .
-COPY LICENSE_DATA.md .
+COPY ATTRIBUTION.md  .
 
 # ── Output directories ─────────────────────────────────────────────────────────
 # data/ is mounted at runtime via -v; pre-create output tree inside the image

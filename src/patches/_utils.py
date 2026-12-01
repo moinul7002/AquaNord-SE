@@ -33,17 +33,38 @@ def check_ee():
 
 # ── station loading ───────────────────────────────────────────────────────────
 
+def feature_table_station_ids(country: str) -> set:
+    """Station ids that actually appear in a country's feature tables.
+
+    The station CSVs list every site the agency knows about, but a patch is only
+    ever usable if that station also has in-situ chemistry. For FI, 46,116 of
+    80,615 listed stations (57%) have no chemistry at all, so extracting their
+    patches is pure cost. SE happens to have no such surplus.
+    """
+    import glob
+    ids = set()
+    for f in sorted(glob.glob(f"data/interim/{country}/feature_table/*.parquet")):
+        ids |= set(pd.read_parquet(f, columns=["station_id"])["station_id"].astype(str))
+    return ids
+
+
 def load_wq_stations(
-    slu_file: Path,
+    slu_file: Optional[Path] = None,
     hydobs_file: Optional[Path] = None,
     fmi_file: Optional[Path] = None,
     pilot_n: Optional[int] = None,
+    wq_only: Optional[str] = None,
 ) -> pd.DataFrame:
     """
     Load WQ monitoring stations.
 
-    Primary source: SLU MVM chemistry stations (Sweden).
-    Optional:       SMHI HydObs hydrological stations + FMI Finnish stations.
+    SE sources: slu_file (SLU MVM), hydobs_file (SMHI HydObs).
+    FI source:  fmi_file (SYKE stations via fetch_syke.py).
+    Pass only the relevant files for country-specific patch runs.
+
+    wq_only: country code ("SE"/"FI"). Keeps only stations that appear in that
+    country's feature tables — i.e. stations that actually have chemistry to
+    pair a patch with. Requires the feature tables to have been built.
 
     Returns DataFrame with columns [station_id, latitude, longitude, source].
     """
@@ -74,6 +95,44 @@ def load_wq_stations(
     )
     stations['station_id'] = stations['station_id'].astype(str)
     stations = stations.sort_values('station_id').reset_index(drop=True)
+
+    if wq_only:
+        wq_only = wq_only.upper()
+        # SYKE is Finland, SLU MVM / SMHI HydObs are Sweden, and their
+        # station_id namespaces overlap by accident (524 shared ids, a median
+        # 491 km apart). Filtering one country's stations against the other's
+        # feature tables would silently keep the wrong stations, so refuse it.
+        supplied = set()
+        if slu_file is not None or hydobs_file is not None:
+            supplied.add("SE")
+        if fmi_file is not None:
+            supplied.add("FI")
+        if len(supplied) > 1:
+            logger.error(
+                f"--wq-only {wq_only} cannot be applied to a mixed-country station "
+                f"list ({sorted(supplied)}). Run one country at a time.")
+            sys.exit(1)
+        if supplied and wq_only not in supplied:
+            other = supplied.pop()
+            logger.error(
+                f"--wq-only {wq_only} was given but the station files are {other} "
+                f"({'SYKE=FI' if other == 'FI' else 'SLU MVM/HydObs=SE'}). "
+                f"Refusing to cross-reference {other} stations against {wq_only} "
+                f"feature tables — the id namespaces overlap.")
+            sys.exit(1)
+
+        keep = feature_table_station_ids(wq_only)
+        if not keep:
+            logger.warning(
+                f"--wq-only {wq_only}: no feature tables under data/interim/{wq_only}"
+                " — keeping all stations")
+        else:
+            before = len(stations)
+            stations = stations[stations['station_id'].isin(keep)].reset_index(drop=True)
+            logger.info(
+                f"WQ-ONLY ({wq_only}): {len(stations):,} of {before:,} stations have "
+                f"chemistry — skipping {before - len(stations):,} "
+                f"({100 * (before - len(stations)) / max(before, 1):.0f}%)")
 
     if pilot_n:
         stations = stations.head(pilot_n).reset_index(drop=True)

@@ -39,8 +39,12 @@ import argparse
 import calendar
 import datetime
 import logging
+import os
 import sys
 import time
+
+from dotenv import load_dotenv
+load_dotenv()
 from pathlib import Path
 
 import numpy as np
@@ -139,12 +143,13 @@ def extract_month(ee, lat: float, lon: float, year: int, month: int,
 
         img = (_mosaic_day(ee, coll.map(mask_fn))
                .select(_BANDS)
-               .multiply(_S2_SCALE))
+               .multiply(_S2_SCALE)
+               .unmask(-9999.0))
 
         for attempt in range(1, max_retries + 1):
             try:
                 info  = img.sampleRectangle(
-                    region=rect, scale=GEE_SCALE_M, defaultValue=-9999
+                    region=rect, scale=GEE_SCALE_M
                 ).getInfo()
                 props = info.get('properties', {})
 
@@ -200,20 +205,27 @@ def main():
         description='Sentinel-2 WQ patches (32×32, 10 MSI bands) via GEE.',
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument('--slu-station-file',    default='data/raw/slu_mvm/slu_mvm_measured_station_ids.csv')
+    p.add_argument('--slu-station-file', default=None,
+                   help='SE SLU MVM station CSV (omit for FI-only runs)')
     p.add_argument('--hydobs-station-file', default=None)
-    p.add_argument('--fmi-station-file',    default=None)
-    p.add_argument('--shard-dir',   default='data/processed/sentinel2_wq_patches')
+    p.add_argument('--fmi-station-file',    default=None,
+                   help='FI SYKE station CSV (omit for SE-only runs)')
+    p.add_argument('--shard-dir',   default='data/processed/sentinel2_wq_patches/SE')
     p.add_argument('--start-year',  type=int, default=2015)
     p.add_argument('--end-year',    type=int, default=2025)
+    p.add_argument('--wq-only', default=None, metavar='COUNTRY',
+                   help="Restrict to stations that appear in that country's "
+                        "feature tables (SE/FI). Skips stations with no chemistry, "
+                        "whose patches could never be used.")
     p.add_argument('--pilot',       type=int, default=None)
     p.add_argument('--gee-project', default=None)
     args = p.parse_args()
 
     ee = check_ee()
     try:
-        ee.Initialize(project=args.gee_project) if args.gee_project else ee.Initialize()
-        logger.info(f"GEE initialised (project={args.gee_project or 'default'})")
+        project = args.gee_project or os.environ.get("GEE_PROJECT")
+        ee.Initialize(project=project) if project else ee.Initialize()
+        logger.info(f"GEE initialised (project={project or 'default'})")
     except Exception as exc:
         logger.error(f"GEE init failed: {exc}")
         sys.exit(1)
@@ -221,11 +233,16 @@ def main():
     shard_dir = Path(args.shard_dir)
     shard_dir.mkdir(parents=True, exist_ok=True)
 
+    _DEFAULT_SLU = 'data/raw/slu_mvm/slu_mvm_measured_station_ids.csv'
+    slu_file = args.slu_station_file or (
+        _DEFAULT_SLU if not args.fmi_station_file else None
+    )
     stations = load_wq_stations(
-        slu_file    = Path(args.slu_station_file),
+        slu_file    = Path(slu_file)                 if slu_file                 else None,
         hydobs_file = Path(args.hydobs_station_file) if args.hydobs_station_file else None,
         fmi_file    = Path(args.fmi_station_file)    if args.fmi_station_file    else None,
         pilot_n     = args.pilot,
+        wq_only     = args.wq_only,
     )
 
     years = list(range(args.start_year, args.end_year + 1))

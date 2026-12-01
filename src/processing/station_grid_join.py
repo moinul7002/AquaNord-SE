@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-SW-STEP-6 — Extract MESAN gridded met at SLU MVM station locations.
+SW-STEP-6 / FI-STEP-6 — Extract MESAN gridded met at WQ station locations.
 
 Reads annual MESAN zarr stores (data/raw/mesan/zarr/mesan_YYYY.zarr) and extracts
-all available variables at the nearest grid cell for each of the 18,743 measured
-SLU MVM stations.
+all available variables at the nearest grid cell for each measured WQ station.
+Supports --country SE (SLU MVM, 18,743 stations) and --country FI (SYKE, ~500 stations).
+MESAN covers the full Nordic domain so no extra data download is needed for FI.
 
 Two zarr formats exist:
   2000-2023: Only 'time' stored as coordinate. Geographic position is recovered
@@ -18,7 +19,7 @@ HIRLAM (2000-2013): ~17 variables, grid 116×102,  rotation (lat_sp=-30, lon_sp=
 AROME  (2014-2023): ~22-27 variables, grid 779×630, rotation (lat_sp=-30, lon_sp=+15)
 AM25H2 (2024-2025): ~11 variables, grid 1069×949, lat/lon stored in zarr
 
-Output: data/interim/SE/mesan/station_mesan_YYYY.parquet
+Output: data/interim/{COUNTRY}/mesan/station_mesan_YYYY.parquet
   Columns: station_id, date, <mesan_vars...>, mesan_product, nearest_grid_distance_m
 
 Note: Nearest-neighbour grid assignment is used for all MESAN variables.
@@ -28,30 +29,41 @@ Note: Nearest-neighbour grid assignment is used for all MESAN variables.
 
 Usage:
     python -m src.processing.station_grid_join
+    python -m src.processing.station_grid_join --country FI
     python -m src.processing.station_grid_join --start-year 2010 --end-year 2020
 """
 
 import argparse
 import logging
+import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import xarray as xr
+import zarr
 from pyproj import CRS, Transformer
 from scipy.spatial import cKDTree
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from common.config import COUNTRY_CONFIG
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
-RAW      = Path("data/raw")
-INTERIM  = Path("data/interim/SE/mesan")
-MESAN    = RAW / "mesan" / "zarr"
-STATIONS = RAW / "slu_mvm" / "slu_mvm_measured_station_ids.csv"
+RAW   = Path("data/raw")
+MESAN = RAW / "mesan" / "zarr"
 
 
-def load_stations() -> pd.DataFrame:
-    df = pd.read_csv(STATIONS, usecols=["station_id", "latitude", "longitude"])
+def _get_paths(country: str):
+    cfg = COUNTRY_CONFIG[country]
+    interim  = Path(f"data/interim/{country}/mesan")
+    stations = RAW / cfg["source_wq"] / cfg["station_file"]
+    return interim, stations
+
+
+def load_stations(country: str) -> pd.DataFrame:
+    _, station_path = _get_paths(country)
+    df = pd.read_csv(station_path, usecols=["station_id", "latitude", "longitude"])
     df["station_id"] = df["station_id"].astype(str)
     return df.dropna(subset=["latitude", "longitude"])
 
@@ -67,12 +79,21 @@ def _haversine_m(lat1: np.ndarray, lon1: np.ndarray,
     return 2 * R * np.arcsin(np.sqrt(np.clip(a, 0, 1)))
 
 
+# ── Time decoding ──────────────────────────────────────────────────────────────
+
+def _decode_time(z_time) -> np.ndarray:
+    """Decode zarr time array (int64 'days since YYYY-01-01') to date objects."""
+    units = dict(z_time.attrs).get('units', '')
+    epoch = pd.Timestamp(units.split('days since ')[-1].strip())
+    vals = np.asarray(z_time).astype(int)
+    return (epoch + pd.to_timedelta(vals, unit='D')).date
+
+
 # ── Method A: 2024-2025 — lat/lon stored as 2D coordinate arrays ──────────────
 
-def _indices_from_kdtree(ds: xr.Dataset, stations: pd.DataFrame):
-    """Return (y_idxs, x_idxs, dist_m) for each station using KD-tree on stored 2D lat/lon."""
-    lats_2d = ds["latitude"].values   # (y, x)
-    lons_2d = ds["longitude"].values  # (y, x)
+def _indices_from_kdtree(lats_2d: np.ndarray, lons_2d: np.ndarray,
+                          stations: pd.DataFrame):
+    """Return (y_idxs, x_idxs, dist_m) using KD-tree on stored 2D lat/lon."""
     ny, nx = lats_2d.shape
     coords = np.column_stack([lats_2d.ravel(), lons_2d.ravel()])
     tree = cKDTree(coords)
@@ -93,34 +114,33 @@ def _indices_from_kdtree(ds: xr.Dataset, stations: pd.DataFrame):
 
 # ── Method B: 2000-2023 — un-rotate stations into GRIB rotated lat/lon frame ──
 
-def _read_grib_grid_params(ds: xr.Dataset):
+def _read_grib_grid_params(attrs: dict):
     """
-    Read GRIB rotation parameters from ds.attrs (dataset-level, consistent across
-    all 2000-2023 zarr stores). Returns dict with keys: lat_sp, lon_sp, lat0, lon0,
-    dlat, dlon, ny, nx — or None if not a rotated_ll grid (e.g. 2024-2025).
+    Read GRIB rotation parameters from root zarr attrs.
+    Returns dict with keys: lat_sp, lon_sp, lat0, lon0, dlat, dlon, ny, nx
+    or None if not a rotated_ll grid (e.g. 2024-2025).
     """
-    a = ds.attrs
-    if a.get("GRIB_gridType") != "rotated_ll":
+    if attrs.get("GRIB_gridType") != "rotated_ll":
         return None
     return {
-        "lat_sp": float(a["GRIB_latitudeOfSouthernPoleInDegrees"]),
-        "lon_sp": float(a["GRIB_longitudeOfSouthernPoleInDegrees"]),
-        "lat0":   float(a["GRIB_latitudeOfFirstGridPointInDegrees"]),
-        "lon0":   float(a["GRIB_longitudeOfFirstGridPointInDegrees"]),
-        "dlat":   float(a["GRIB_jDirectionIncrementInDegrees"]),
-        "dlon":   float(a["GRIB_iDirectionIncrementInDegrees"]),
-        "ny":     int(a["GRIB_Ny"]),
-        "nx":     int(a["GRIB_Nx"]),
+        "lat_sp": float(attrs["GRIB_latitudeOfSouthernPoleInDegrees"]),
+        "lon_sp": float(attrs["GRIB_longitudeOfSouthernPoleInDegrees"]),
+        "lat0":   float(attrs["GRIB_latitudeOfFirstGridPointInDegrees"]),
+        "lon0":   float(attrs["GRIB_longitudeOfFirstGridPointInDegrees"]),
+        "dlat":   float(attrs["GRIB_jDirectionIncrementInDegrees"]),
+        "dlon":   float(attrs["GRIB_iDirectionIncrementInDegrees"]),
+        "ny":     int(attrs["GRIB_Ny"]),
+        "nx":     int(attrs["GRIB_Nx"]),
     }
 
 
-def _indices_from_rotation(ds: xr.Dataset, stations: pd.DataFrame):
+def _indices_from_rotation(attrs: dict, stations: pd.DataFrame):
     """
     Un-rotate station WGS84 lat/lon into the GRIB rotated frame, then compute
     grid (y, x) indices directly — O(n_stations), no KD-tree needed.
     Returns (y_idx, x_idx, dist_m).
     """
-    p = _read_grib_grid_params(ds)
+    p = _read_grib_grid_params(attrs)
     if p is None:
         return None, None, None
 
@@ -172,34 +192,36 @@ def extract_year(year: int, stations: pd.DataFrame) -> pd.DataFrame:
     mesan_product = "HIRLAM" if year <= 2013 else "AROME"
     logger.info(f"  {year}: loading {zarr_path.name}  [{mesan_product}]")
 
-    ds = xr.open_zarr(str(zarr_path))
+    # Use zarr directly — xarray's zarr v3 backend corrupts state across sequential opens
+    z = zarr.open_group(str(zarr_path), mode='r')
+    all_keys = set(z.keys())
+    coord_keys = {'time', 'latitude', 'longitude'}
 
-    # Choose lookup method based on what's stored in the zarr
-    if "latitude" in ds.coords and "longitude" in ds.coords:
+    if "latitude" in all_keys and "longitude" in all_keys:
         # 2024-2025: geographic coords stored directly
-        y_idxs, x_idxs, dist_m = _indices_from_kdtree(ds, stations)
+        lats_2d = np.asarray(z["latitude"])
+        lons_2d = np.asarray(z["longitude"])
+        y_idxs, x_idxs, dist_m = _indices_from_kdtree(lats_2d, lons_2d, stations)
     else:
-        # 2000-2023: recover from GRIB rotation params
-        y_idxs, x_idxs, dist_m = _indices_from_rotation(ds, stations)
+        # 2000-2023: recover from GRIB rotation params in root attrs
+        attrs = dict(z.attrs)
+        y_idxs, x_idxs, dist_m = _indices_from_rotation(attrs, stations)
         if y_idxs is None:
             logger.error(f"  {year}: could not determine grid indices — skipping")
-            ds.close()
             return pd.DataFrame()
 
-    dates = pd.to_datetime(ds["time"].values).date
-    data_vars = list(ds.data_vars)
+    dates = _decode_time(z["time"])
+    data_vars = [k for k in all_keys if k not in coord_keys]
     logger.info(f"  {year}: {len(data_vars)} variables, {len(dates)} days, {len(stations)} stations")
 
     # Vectorised extraction: arr[:,y_idxs,x_idxs] → shape (n_time, n_stations)
     var_arrays = {}
     for var in data_vars:
         try:
-            arr = ds[var].values  # (time, y, x)
+            arr = np.asarray(z[var])   # (time, y, x)
             var_arrays[var] = arr[:, y_idxs, x_idxs]
         except Exception as exc:
             logger.debug(f"  {year}/{var}: skipped — {exc}")
-
-    ds.close()
 
     n_time     = len(dates)
     n_stations = len(stations)
@@ -219,15 +241,19 @@ def extract_year(year: int, stations: pd.DataFrame) -> pd.DataFrame:
 
 # ── Entry points ───────────────────────────────────────────────────────────────
 
-def run(start_year: int = 2000, end_year: int = 2025) -> None:
-    INTERIM.mkdir(parents=True, exist_ok=True)
+def run(start_year: int = 2000, end_year: int = 2025, country: str = "SE") -> None:
+    if country not in COUNTRY_CONFIG:
+        raise ValueError(f"Unknown country '{country}'. Choose from: {list(COUNTRY_CONFIG)}")
 
-    logger.info("Loading station list")
-    stations = load_stations()
+    interim, _ = _get_paths(country)
+    interim.mkdir(parents=True, exist_ok=True)
+
+    logger.info(f"Loading station list for {country}")
+    stations = load_stations(country)
     logger.info(f"  {len(stations):,} stations with coordinates")
 
     for year in range(start_year, end_year + 1):
-        out_path = INTERIM / f"station_mesan_{year}.parquet"
+        out_path = interim / f"station_mesan_{year}.parquet"
         if out_path.exists():
             logger.info(f"  {year}: already exists, skipping")
             continue
@@ -242,16 +268,16 @@ def run(start_year: int = 2000, end_year: int = 2025) -> None:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Extract MESAN at SLU MVM station locations")
+    parser = argparse.ArgumentParser(
+        description="Extract MESAN at WQ station locations (SE or FI)"
+    )
     parser.add_argument("--start-year", type=int, default=2000)
     parser.add_argument("--end-year",   type=int, default=2025)
-    parser.add_argument("--country",    type=str, default="SE")
+    parser.add_argument("--country",    type=str, default="SE",
+                        choices=list(COUNTRY_CONFIG),
+                        help="Country code (default: SE)")
     args = parser.parse_args()
-
-    if args.country != "SE":
-        logger.warning("Only SE is supported in v1 — ignoring --country")
-
-    run(args.start_year, args.end_year)
+    run(args.start_year, args.end_year, args.country)
 
 
 if __name__ == "__main__":

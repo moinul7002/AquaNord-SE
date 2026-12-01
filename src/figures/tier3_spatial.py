@@ -31,7 +31,7 @@ Panel F: ERA5 catchment gradient vs WQ variability
 Output: data/outputs/figures/fig_tier3_spatial.png  (300 dpi)
 
 Usage:
-    python -m src.evaluation.tier3_spatial
+    python -m src.figures.tier3_spatial
 """
 
 import logging
@@ -48,6 +48,22 @@ logger = logging.getLogger(__name__)
 
 RAW     = Path("data/raw")
 INTERIM = Path("data/interim/SE")
+
+# Country selection — rebinds INTERIM and the per-country source paths.
+COUNTRY = "SE"
+
+
+def _set_country(country: str) -> None:
+    global COUNTRY, INTERIM
+    COUNTRY = country.upper()
+    INTERIM = Path(f"data/interim/{COUNTRY}")
+
+
+def _cfg():
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from common.config import COUNTRY_CONFIG
+    return COUNTRY_CONFIG[COUNTRY]
 OUT     = Path("data/outputs/figures")
 
 
@@ -71,7 +87,8 @@ def _load_chemistry_annual() -> pd.DataFrame:
 
 def _load_chemistry_raw() -> pd.DataFrame:
     frames = []
-    for p in sorted((RAW / "slu_mvm").glob("slu_mvm_chemistry_*.parquet")):
+    src = _cfg()["source_wq"]
+    for p in sorted((RAW / src).glob(f"{src}_chemistry_*.parquet")):
         df = pd.read_parquet(p)
         df["year"] = int(p.stem.split("_")[-1])
         df["month"] = pd.to_datetime(df["sampling_date"]).dt.month
@@ -84,7 +101,7 @@ def _load_chemistry_raw() -> pd.DataFrame:
 
 
 def _load_atlas() -> pd.DataFrame:
-    p = RAW / "hydroatlas" / "hydroatlas_station_covariates_SE.parquet"
+    p = RAW / "hydroatlas" / f"hydroatlas_station_covariates_{COUNTRY}.parquet"
     df = pd.read_parquet(p)
     return df.assign(station_id=lambda d: d["station_id"].astype(str))
 
@@ -503,6 +520,11 @@ def panel_era5_gradient_vs_wq(ax, derived: pd.DataFrame, atlas: pd.DataFrame):
 # ── main ──────────────────────────────────────────────────────────────────────
 
 def main():
+    import argparse
+    ap = argparse.ArgumentParser(description="Tier 3 — spatial credibility")
+    ap.add_argument("--country", default="SE", choices=["SE", "FI"])
+    _set_country(ap.parse_args().country)
+    logger.info(f"Country: {COUNTRY}  ({INTERIM})")
     OUT.mkdir(parents=True, exist_ok=True)
     INTERIM.mkdir(parents=True, exist_ok=True)
 

@@ -14,7 +14,7 @@ Panel D: ERA5 lake mixing-layer temperature vs dissolved oxygen % saturation —
 Output: data/outputs/figures/fig_tier1_fidelity.png  (300 dpi)
 
 Usage:
-    python -m src.evaluation.tier1_fidelity
+    python -m src.figures.tier1_fidelity
 """
 
 import logging
@@ -29,25 +29,32 @@ from scipy import stats
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-RAW     = Path("data/raw")
-INTERIM = Path("data/interim/SE")
-OUT     = Path("data/outputs/figures")
+RAW       = Path("data/raw")
+PROCESSED = Path("data/processed")
+INTERIM   = Path("data/interim/SE")
+OUT       = Path("data/outputs/figures")
 
 
 # ── loaders ───────────────────────────────────────────────────────────────────
 
 def _load_era5(col: str) -> pd.DataFrame:
-    frames = []
-    for p in sorted((RAW / "era5").glob("era5_sweden_*.parquet")):
-        df = pd.read_parquet(p)
-        if col in df.columns:
-            frames.append(df[["station_id", "date", col]])
-    if not frames:
+    """ERA5 daily values keyed by grid cell: cell_id, date, <col>.
+
+    The raw station-keyed extraction covered one representative station per
+    grid cell (~1/3 of WQ stations) and cross-joined two distant cells wherever
+    SMHI HydroObs and SLU MVM shared a station id. Observations are matched to
+    these on cell_id via era5_station_remap.add_cell_id(), which both fixes
+    those defects and keeps the ERA5 side at ~6k cells rather than expanding
+    it to every station.
+    """
+    from src.processing.era5_station_remap import load_cell_series
+
+    df = load_cell_series("SE", [col])
+    if df.empty:
+        logger.warning("No cell-keyed ERA5 found — run src.processing.era5_station_remap")
         return pd.DataFrame()
-    df = pd.concat(frames, ignore_index=True)
     df["date"] = pd.to_datetime(df["date"])
-    df["station_id"] = df["station_id"].astype(str)
-    return df
+    return df[["cell_id", "date", col]]
 
 
 def _load_slu(cols: list) -> pd.DataFrame:
@@ -110,6 +117,12 @@ def _add_regression_line(ax, x, y, color="steelblue"):
             bbox=dict(boxstyle="round", fc="white", alpha=0.8))
 
 
+def _with_cell_id(df: pd.DataFrame) -> pd.DataFrame:
+    """Attach each station's ERA5 grid cell so it can join the cell-keyed ERA5."""
+    from src.processing.era5_station_remap import add_cell_id
+    return add_cell_id(df, "SE").dropna(subset=["cell_id"])
+
+
 # ── panels ─────────────────────────────────────────────────────────────────────
 
 def panel_lake_temp(ax, era5_lmlt: pd.DataFrame, slu: pd.DataFrame, atlas: pd.DataFrame):
@@ -120,11 +133,12 @@ def panel_lake_temp(ax, era5_lmlt: pd.DataFrame, slu: pd.DataFrame, atlas: pd.Da
         ax.set_title("(A) ERA5 lake temp vs in-situ (pending)")
         return
 
-    # Match: merge ERA5 lmlt on (station_id, date within ±1 day)
+    # Match: merge ERA5 lmlt on (the station's ERA5 grid cell, date)
     slu_temp = slu.dropna(subset=["water_temp_c"]).copy()
+    slu_temp = _with_cell_id(slu_temp)
     merged = slu_temp.merge(
         era5_lmlt.rename(columns={"lmlt_c": "era5_lmlt"}),
-        on=["station_id", "date"], how="inner"
+        on=["cell_id", "date"], how="inner"
     )
     merged = merged.merge(atlas, on="station_id", how="left")
     merged = merged[(merged["month"] >= 5) & (merged["month"] <= 10)]  # ice-free
@@ -165,13 +179,15 @@ def panel_precip_colour(ax, era5_tp: pd.DataFrame, slu: pd.DataFrame):
         return
 
     # Monthly means per station, then cross-correlate at lags 0–8 weeks
-    era5_m = era5_tp.groupby(["station_id", era5_tp["date"].dt.to_period("M")])["tp_mm"].sum().reset_index()
-    slu_m  = slu.dropna(subset=["colour_mg_pt_l"]).copy()
+    era5_m = era5_tp.groupby(["cell_id", era5_tp["date"].dt.to_period("M")])["tp_mm"].sum().reset_index()
+    slu_m  = _with_cell_id(slu.dropna(subset=["colour_mg_pt_l"]).copy())
     slu_m["period"] = pd.to_datetime(slu_m["date"]).dt.to_period("M")
-    slu_m  = slu_m.groupby(["station_id", "period"])["colour_mg_pt_l"].mean().reset_index()
+    # Grouped per station, not per cell — each station keeps its own colour
+    # series and simply picks up its cell's precipitation.
+    slu_m  = slu_m.groupby(["station_id", "cell_id", "period"])["colour_mg_pt_l"].mean().reset_index()
 
     era5_m["period"] = era5_m["date"]
-    merged = era5_m.merge(slu_m, on=["station_id", "period"])
+    merged = era5_m.merge(slu_m, on=["cell_id", "period"])
 
     if len(merged) < 50:
         ax.text(0.5, 0.5, "Insufficient coincident data", ha="center",
@@ -184,7 +200,7 @@ def panel_precip_colour(ax, era5_tp: pd.DataFrame, slu: pd.DataFrame):
     for lag in lags:
         shifted_tp = era5_m.copy()
         shifted_tp["period"] = shifted_tp["period"] + lag
-        m2 = shifted_tp.merge(slu_m, on=["station_id", "period"])
+        m2 = shifted_tp.merge(slu_m, on=["cell_id", "period"])
         if len(m2) > 20:
             r, _ = stats.pearsonr(m2["tp_mm"].values, m2["colour_mg_pt_l"].values)
             corrs.append((lag, r, len(m2)))
@@ -217,12 +233,12 @@ def panel_hirlam_arome(ax, era5_t2m: pd.DataFrame, metobs: pd.DataFrame):
     from scipy.spatial import cKDTree
 
     # ERA5 and MetObs use different station networks — spatial match required.
-    # Map each MetObs station to the nearest ERA5 extraction point (≤ 25 km).
-    slu = (pd.read_csv(RAW / "slu_mvm" / "slu_mvm_measured_station_ids.csv")
-             .dropna(subset=["latitude", "longitude"]))
-    slu["station_id"] = slu["station_id"].astype(str)
-    era5_ids      = set(era5_t2m["station_id"].unique())
-    era5_stations = slu[slu["station_id"].isin(era5_ids)].drop_duplicates("station_id")
+    # Match each MetObs station to the nearest ERA5 grid cell centre (<= 25 km).
+    # Previously this looked ERA5 station ids up in the SLU coordinate table,
+    # which picked the wrong location for any id shared by two networks.
+    from src.processing.era5_station_remap import cell_coordinates
+    era5_cells = cell_coordinates("SE")
+    era5_cells = era5_cells[era5_cells["cell_id"].isin(set(era5_t2m["cell_id"].unique()))]
 
     if "latitude" not in metobs.columns:
         ax.text(0.5, 0.5, "MetObs lat/lon not available", ha="center", va="center",
@@ -233,26 +249,25 @@ def panel_hirlam_arome(ax, era5_t2m: pd.DataFrame, metobs: pd.DataFrame):
     met_coords = (metobs.dropna(subset=["latitude", "longitude"])
                         .groupby("station_id")[["latitude", "longitude"]]
                         .first().reset_index())
-    tree = cKDTree(era5_stations[["latitude", "longitude"]].values)
+    tree = cKDTree(era5_cells[["latitude", "longitude"]].values)
     dists, idxs = tree.query(met_coords[["latitude", "longitude"]].values, k=1)
     valid = dists < 0.25
     mapping = pd.DataFrame({
-        "station_id":      met_coords["station_id"].values[valid],
-        "era5_station_id": era5_stations["station_id"].values[idxs[valid]],
+        "station_id": met_coords["station_id"].values[valid],
+        "cell_id":    era5_cells["cell_id"].values[idxs[valid]],
     })
 
-    # Monthly means — map MetObs to ERA5 station then aggregate
+    # Monthly means — map MetObs to its ERA5 cell then aggregate
     metobs_mapped = metobs.merge(mapping, on="station_id")
-    era5_m = (era5_t2m.groupby(["station_id", era5_t2m["date"].dt.to_period("M")])
+    era5_m = (era5_t2m.groupby(["cell_id", era5_t2m["date"].dt.to_period("M")])
                       ["t2m_mean_c"].mean().reset_index())
     era5_m["period"] = era5_m["date"]
     met_m  = (metobs_mapped.groupby(
-                  ["era5_station_id", pd.to_datetime(metobs_mapped["date"]).dt.to_period("M")])
-                  ["air_temp_c"].mean().reset_index()
-                  .rename(columns={"era5_station_id": "station_id"}))
+                  ["cell_id", pd.to_datetime(metobs_mapped["date"]).dt.to_period("M")])
+                  ["air_temp_c"].mean().reset_index())
     met_m["period"] = met_m["date"]
 
-    merged = era5_m.merge(met_m, on=["station_id", "period"])
+    merged = era5_m.merge(met_m, on=["cell_id", "period"])
     merged["year"] = merged["period"].dt.year
     merged["bias"] = merged["t2m_mean_c"] - merged["air_temp_c"]
     merged["period_label"] = merged["year"].apply(
@@ -303,9 +318,10 @@ def panel_do_pct_saturation(ax, era5_lmlt: pd.DataFrame, slu: pd.DataFrame):
     do_sat = 14.62 - 0.3898*T + 0.006969*T**2 - 5.596e-5*T**3
     slu_do["do_pct"] = (slu_do["do_mg_l"].values / do_sat * 100).clip(0, 150)
 
+    slu_do = _with_cell_id(slu_do)
     merged = slu_do.merge(
-        era5_lmlt[["station_id", "date", "lmlt_c"]],
-        on=["station_id", "date"], how="inner"
+        era5_lmlt[["cell_id", "date", "lmlt_c"]],
+        on=["cell_id", "date"], how="inner"
     ).dropna(subset=["lmlt_c", "do_pct"])
 
     if len(merged) < 50:
